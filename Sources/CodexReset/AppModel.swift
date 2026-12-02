@@ -473,6 +473,10 @@ final class AppModel: ObservableObject {
             return
         }
         resetHistory = history
+        // 启动时以最近一条记录作为已知窗口，避免同一窗口每次启动都重复记录。
+        if let latest = history.first {
+            lastResetsAt = Int(latest.nextResetAt.timeIntervalSince1970)
+        }
     }
 
     private func saveResetHistory() {

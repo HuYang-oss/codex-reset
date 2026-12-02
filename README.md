@@ -99,9 +99,13 @@ several agents/projects at once, that's a lot of babysitting.
 ```bash
 git clone https://github.com/boyso/codex-reset.git
 cd codex-reset
-./test.sh                  # Swift Testing suite
-swift build -c release
+./test.sh                              # Swift Testing suite
+INSTALL_DIR="$PWD/build" ./make_app.sh # build the .app with the working SDK
 ```
+
+On a Command Line Tools-only Mac the default SDK (27.2) is missing SwiftUI
+macro plugins, so `swift build` alone may fail. `make_app.sh` / `test.sh`
+automatically use the 26.5 SDK when present.
 
 ### Use as a menu-bar app (recommended)
 
