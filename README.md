@@ -213,7 +213,7 @@ from fork review:
 
 ### Verification status
 
-- `./test.sh`: 21 Swift Testing tests pass (quota gate, Goal reader, retry
+- `./test.sh`: 23 Swift Testing tests pass (quota gate, Goal reader, retry
   ledger, receipts, search, logs, runtime discovery, client timeout).
 - Isolated end-to-end: real `codex app-server` stdio, synthetic thread,
   `usage_limited` Goal -> app `--continue` -> Goal active and `turn/start`

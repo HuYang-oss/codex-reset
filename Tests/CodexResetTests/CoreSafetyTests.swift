@@ -201,6 +201,23 @@ struct CoreSafetyTests {
         #expect(!FileManager.default.fileExists(atPath: old.path))
     }
 
+    @Test("Usage history deduplicates the same 5h window")
+    func usageHistoryDedup() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let reset = Date(timeIntervalSince1970: 1_800_018_000)
+        let a = UsageResetEvent(windowStart: start, nextResetAt: reset, usedPercent: 100,
+                                detectedAt: reset.addingTimeInterval(-10))
+        let b = UsageResetEvent(windowStart: start.addingTimeInterval(1),
+                                nextResetAt: reset.addingTimeInterval(1), usedPercent: 100,
+                                detectedAt: reset)
+        let older = UsageResetEvent(windowStart: start.addingTimeInterval(-18_000),
+                                    nextResetAt: reset.addingTimeInterval(-18_000), usedPercent: 80)
+        let result = UsageHistory.deduplicated([b, a, older])
+        #expect(result.count == 2)
+        #expect(result.first?.id == b.id)
+        #expect(result.last?.id == older.id)
+    }
+
     @Test("GUI composer candidate filter rejects search fields and upper-half text")
     func composerCandidate() {
         let window = CGRect(x: 0, y: 0, width: 900, height: 900)

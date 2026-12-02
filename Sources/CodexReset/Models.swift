@@ -171,3 +171,19 @@ struct UsageResetEvent: Codable, Identifiable {
     }
 }
 
+enum UsageHistory {
+    /// 同一 5h 窗口在早期版本中可能因每次启动重复写入；按分钟归并，
+    /// 保留最新一条（输入应已按最新在前排序）。
+    static func deduplicated(_ events: [UsageResetEvent]) -> [UsageResetEvent] {
+        var seen = Set<String>()
+        var result: [UsageResetEvent] = []
+        for event in events {
+            let start = Int(event.windowStart.timeIntervalSince1970 / 60)
+            let reset = Int(event.nextResetAt.timeIntervalSince1970 / 60)
+            let key = "\(start)-\(reset)"
+            if seen.insert(key).inserted { result.append(event) }
+        }
+        return result
+    }
+}
+

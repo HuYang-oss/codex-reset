@@ -472,9 +472,13 @@ final class AppModel: ObservableObject {
               let history = try? JSONDecoder().decode([UsageResetEvent].self, from: data) else {
             return
         }
-        resetHistory = history
+        let deduplicated = UsageHistory.deduplicated(history)
+        resetHistory = deduplicated
+        if deduplicated.count != history.count {
+            saveResetHistory()
+        }
         // 启动时以最近一条记录作为已知窗口，避免同一窗口每次启动都重复记录。
-        if let latest = history.first {
+        if let latest = deduplicated.first {
             lastResetsAt = Int(latest.nextResetAt.timeIntervalSince1970)
         }
     }
