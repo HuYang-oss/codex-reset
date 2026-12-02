@@ -37,43 +37,59 @@ several agents/projects at once, that's a lot of babysitting.
 
 ## Features
 
-- **Menu-bar status** — live 5h / 1w usage bars, next-reset countdown, plan
-  type and credit balance at a glance.
-- **Auto-resume** — when the 5h window resets, CodexReset automatically sends
-  "继续" to the conversations you've checked. Nothing is pre-selected: tick the
-  paused conversations you care about (or hit "select all"), or add any other
-  conversation from the full list.
-- **Browse all conversations** — every project and its conversations are listed
-  (grouped by project, archived and sub-agent threads filtered out). Check any
-  conversation, even one that isn't paused yet, to have it resumed too.
-- **Double-click to jump** — opens the conversation in Codex via its deep link.
-- **Usage history timeline** — each 5h window reset is recorded automatically,
-  so you can see the exact time usage recovers every day.
-- **Detects pauses for you** — conversations stopped by
-  `usageLimitExceeded` are found automatically, with their recovery time shown.
-- **CLI mode** — `--query` prints usage, `--continue <thread_id>` resumes one
-  thread from the terminal.
+- **Menu-bar status** — remaining 5h / weekly quota, next-reset countdown,
+  backend permission state, plan type and credit balance.
+- **Safe auto-resume** — only after the backend explicitly reports ordinary
+  usage as allowed, confirmed by two independent reads. Checked conversations
+  whose latest turn failed with `usageLimitExceeded` are resumed once per
+  failed turn; new quota cycles can resume again.
+- **Goal-aware** — reads `goals_1.sqlite` read-only and resumes a
+  `usage_limited` Goal through Codex's official `thread/goal/set` app-server
+  method. Paused/blocked/complete/budget-limited Goals are not auto-resumed.
+- **Verified delivery** — every send is recorded per failed turn. A timeout or
+  ambiguous result becomes `uncertain` and stops automatic retries; it never
+  falls through to GUI for the same attempt.
+- **Local-first transport** — owns a private `codex app-server` over stdio.
+  No localhost listening port, no `pkill`, and only this child process is
+  terminated on quit or reconnect.
+- **GUI fallback, last resort** — only when the app-server clearly did not
+  submit, the target chat title is unique and verified, the screen is unlocked,
+  Accessibility is granted, and the composer is empty. A non-empty draft is
+  never overwritten or submitted. Delivery is confirmed from the history
+  DB/rollout before the chat is marked handled. `--gui-preflight` reports the
+  current window/composer/draft state read-only.
+- **Search and selection** — search titles/project paths; selections persist
+  across restarts; manual continue, stop-this-round, custom command.
+- **Light/dark native UI** — Simplified Chinese interface, adaptive palette,
+  no forced appearance.
+- **Local logs and history** — 5h window timeline; JSONL activity logs under
+  `~/Library/Logs/CodexReset/` with 7-day retention and user-only permissions.
+- **CLI mode** — `--query` prints usage, quota permission and paused threads;
+  `--continue <thread_id>` resumes one thread from the terminal.
 
 ### How auto-resume works
 
-Most reliable first:
-
-1. **Local app-server (preferred)** — CodexReset discovers a Codex CLI
-   (`CODEX_CLI_PATH`, `~/.local/bin/codex`, the ChatGPT.app bundle, Homebrew,
-   npm, or PATH) and starts a private app-server instance sharing the same
-   `CODEX_HOME`. It never kills app-server processes owned by Codex or other
-   agents.
-2. **Legacy control socket** — if an older Codex build exposes
-   `~/.codex/app-server-control/app-server-control.sock`, CodexReset reuses it.
-3. **GUI fallback** — if the local protocol cannot take the thread, it
-   deep-links into Codex, focuses the input box, pastes your command and sends
-   it with **⌘Enter** (requires **Accessibility** permission, optional).
+1. **Runtime discovery** — resolves the desktop app bundle via Info.plist and
+   `Contents/Resources/codex-cli/codex-package.json`, and the CLI from
+   `CODEX_CLI_PATH`, `~/.local/bin`, ChatGPT.app, Homebrew, npm, or PATH.
+2. **Quota gate** — `ordinaryUsageAllowed` is authoritative. Reset times and
+   percentages are only display hints; `rateLimitReachedType`,
+   `spendControlReached`, individual limits and all `rateLimitsByLimitId`
+   buckets must also be clear. Auto-resume waits for a second independent read.
+3. **Goal + conversation** — a `usage_limited` Goal is activated with
+   `thread/goal/set`; then `thread/resume` + `turn/start` run through the
+   private app-server.
+4. **Receipts** — a successful `turn/start` is a server receipt; GUI sends
+   require a new user message in the history DB or current rollout. An
+   unconfirmed/ambiguous result stops automatic retries instead of sending a
+   duplicate.
+5. **Bounded recovery** — at most one initial send plus three retries per failed
+   turn, with a 30-second verification interval. State is persisted.
 
 ## Requirements
 
 - macOS 14+
-- The [Codex desktop app](https://openai.com/codex/) (this is a companion, it
-  doesn't bundle Codex itself)
+- The [Codex desktop app](https://openai.com/codex/) and/or a Codex CLI
 - Xcode command line tools for building (`xcode-select --install`)
 
 ## Install & run
@@ -83,6 +99,7 @@ Most reliable first:
 ```bash
 git clone https://github.com/boyso/codex-reset.git
 cd codex-reset
+./test.sh                  # Swift Testing suite
 swift build -c release
 ```
 
@@ -101,18 +118,20 @@ the SDK explicitly.
 Then click the menu-bar icon to open the panel. Optionally:
 
 - Give **CodexReset** Accessibility permission (System Settings →
-  Privacy & Security → Accessibility) so the GUI fallback channel can type into
-  Codex. This is optional: the local app-server channel does not need it. The
-  panel shows a live "Accessibility" status so you know when it's granted.
+  Privacy & Security → Accessibility) only if you want the GUI fallback. The
+  local app-server channel does not need it. Ad-hoc re-signing changes the
+  code identity, so re-grant after replacing the app.
 - Use `./install_launchagent.sh` to start the app at login without a terminal.
-  Its log is written to `~/Library/Logs/CodexReset.log` with user-only
-  permissions.
+  The LaunchAgent's stdout goes to `~/Library/Logs/CodexReset.log`; structured
+  activity logs go to `~/Library/Logs/CodexReset/activity-*.jsonl`. Both are
+  user-only.
 
 ### CLI only
 
 ```bash
 .build/release/CodexReset --query                    # usage + paused threads
 .build/release/CodexReset --continue <thread_id>     # resume one thread now
+.build/release/CodexReset --gui-preflight            # read-only AX/composer diagnostic
 ```
 
 ## Keep Mac awake while a selected task is pending (opt-in)
@@ -133,20 +152,26 @@ The setting does not change system-wide macOS sleep preferences; it uses a tempo
 | Auto-resume on/off | panel toggle `用量恢复后自动继续` |
 | Prevent idle sleep while selected tasks wait/run | Settings gear → `等待恢复时防止睡眠` (off by default) |
 | Command sent | panel `指令` field (default `继续`) |
-| Which conversations | checkbox list in the panel |
+| Which conversations | checkbox list; selection persists across restarts |
+| Search | search field above the tabs (title or project path) |
+| Stop this round | button appears while a recovery batch is running |
 | Codex CLI path | `CODEX_CLI_PATH` env var; otherwise auto-discovered |
 | `CODEX_HOME` | env var overrides `~/.codex` (advanced) |
+| Activity logs | `~/Library/Logs/CodexReset/activity-*.jsonl` (7 days, 0600) |
 
 CodexReset never writes `~/.codex/config.toml`.
 
 ## Privacy
 
-- CodexReset reads only **local** files (`~/.codex` state and history
-  databases, opened with `SQLITE_OPEN_READONLY` + `PRAGMA query_only`) and talks
-  to Codex's local app-server over loopback or a Unix socket.
+- CodexReset reads only **local** files (`~/.codex` state, history and
+  `goals_1.sqlite`, opened with `SQLITE_OPEN_READONLY` + `PRAGMA query_only`)
+  and talks to its own Codex app-server over stdin/stdout. There is no local
+  TCP listener.
 - It does not read `auth.json`, does not write `config.toml`, and never kills
   app-server processes by command-line pattern.
-- No data leaves your machine. No account, no telemetry.
+- Logs may contain chat titles and project paths; they stay local with 0700
+  directory / 0600 file permissions. No data leaves your machine. No account,
+  no telemetry.
 
 ## Building the .app icon
 
@@ -163,23 +188,61 @@ the normal way within your plan.
 
 ## Local adaptation notes (2026-12-03)
 
-This local branch keeps the Chinese UI and integrates the verified parts of
-upstream PRs #3 and #4:
+This local branch keeps the Simplified Chinese UI and native appearance. It
+integrates the verified parts of upstream PRs #3 and #4, plus targeted fixes
+from fork review:
 
-- PR #3: latest-turn-only pause detection, per-failed-turn deduplication
-  persisted across restarts, selected-chat persistence, opt-in idle-sleep
-  prevention, and regression tests.
-- PR #4: removed the startup `pkill -f "app-server --listen"` that could kill
-  Codex or other agents' servers; cleanup is now limited to the child process
-  owned by this manager.
-- Additional local fixes: launchd-safe Codex CLI discovery (including
-  `~/.local/bin/codex` and the ChatGPT.app bundle), read-only SQLite access,
-  bounded reconnect/backoff, request timeouts, WebSocket handshake validation,
-  `SO_NOSIGPIPE`, AppleScript argument passing, and private log location.
-- PR #5 was reviewed but not merged: its English-only UI and forced dark theme
-  conflict with the requirement to preserve the Simplified Chinese interface
-  and native macOS appearance; its reliability changes are already covered by
-  #3/#4.
+- PR #3: latest-turn-only pause detection, per-failed-turn deduplication,
+  selected-chat persistence, opt-in idle-sleep prevention, regression tests.
+- PR #4: removed the startup `pkill -f "app-server --listen"`; cleanup is
+  limited to the child process owned by this manager.
+- Fork review: PR #5 was not merged (English-only/forced dark, old PR #3 core).
+  Ideas were selectively adapted from ryoma-oss (Goal state, rollout receipts),
+  censujiang (screen-lock awareness, bounded retry), EdgarZhong (stdio
+  transport, quota semantics), and arthurglaizal (remaining quota, search).
+- Local architecture: owned stdio app-server (no localhost port), runtime
+  discovery via `codex-package.json`/Info.plist, read-only SQLite, structured
+  `ordinaryUsageAllowed` quota gate with two reads, official Goal activation,
+  delivery receipts, bounded retry ledger, uncertain-send stop, screen-lock
+  deferral, search, persistent selection, stop-this-round, remaining-quota UI,
+  adaptive light/dark palette, and 7-day local JSONL logs.
+
+### Verification status
+
+- `./test.sh`: 21 Swift Testing tests pass (quota gate, Goal reader, retry
+  ledger, receipts, search, logs, runtime discovery, client timeout).
+- Isolated end-to-end: real `codex app-server` stdio, synthetic thread,
+  `usage_limited` Goal -> app `--continue` -> Goal active and `turn/start`
+  confirmed; temp CODEX_HOME removed afterwards.
+- Launchd-like environment: discovered `~/.local/bin/codex` (0.173.0), read
+  live quota, desktop bundle `com.openai.codex`, Goal status; existing Codex /
+  VS Code / exec-server PIDs unchanged.
+- Process recovery: killed the app's own app-server child; it reconnected with
+  a new child; quitting stopped only its own child. Other PIDs unchanged.
+- UI: light and dark panel/settings screenshots verified with real local data
+  (limited quota, 3 paused chats, one Goal badge).
+- `--gui-preflight` on the live desktop found the ChatGPT window, exactly one
+  composer, and a 22-character unsent draft; it reported
+  `wouldRefuseDraft=true` without clicking or typing. This verifies the GUI
+  safety gate, not GUI delivery.
+- **Not yet live-verified:** an actual quota reset resuming a real task; GUI
+  fallback delivery to a real disposable chat (needs Accessibility and user
+  consent); lock-screen deferral on a real lock; weekly reset; multi-day
+  resource use.
+
+### Known caveats
+
+- Ad-hoc signing changes the code identity; macOS may require re-granting
+  Accessibility after each rebuild. The core app-server path does not need it.
+- Goal rows are read read-only; if `goals_1.sqlite` is temporarily unreadable,
+  automatic recovery stops rather than guessing. Objective text is not stored.
+- GUI fallback is a last resort. It verifies the front-window title before
+  input and requires a local receipt, but it still uses a coordinate click into
+  the composer; live validation on a disposable chat is required.
+- Automatic screen-lock prevention is intentionally not implemented. The app
+  only detects locks and defers GUI input.
+- Rollback: keep the pre-install `/Applications/CodexReset.app` backup and the
+  original LaunchAgent state; restore them to return to the previous build.
 
 ## License
 

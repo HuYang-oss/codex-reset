@@ -39,11 +39,16 @@ final class AppServerClient {
 
     /// 收到的服务端通知回调 (method, params)
     var onNotification: ((String, [String: Any]) -> Void)?
+    /// 传输层断开时通知上层，便于立即重连而不是等下一次轮询。
+    var onTransportClosed: ((Swift.Error?) -> Void)?
 
     init(transport: AppServerTransport) {
         self.transport = transport
         transport.onText = { [weak self] text in self?.handle(text) }
-        transport.onClose = { [weak self] _ in self?.failAllPending(ClientError.closed) }
+        transport.onClose = { [weak self] error in
+            self?.failAllPending(ClientError.closed)
+            self?.onTransportClosed?(error)
+        }
     }
 
     /// 启动传输（stdio：拉起并持有子进程）
@@ -139,7 +144,7 @@ final class AppServerClient {
                 timeoutWorkItems[id] = timeoutItem
             }
             DispatchQueue.global(qos: .utility).asyncAfter(
-                deadline: .now() + max(1, timeout),
+                deadline: .now() + max(0.1, timeout),
                 execute: timeoutItem
             )
 

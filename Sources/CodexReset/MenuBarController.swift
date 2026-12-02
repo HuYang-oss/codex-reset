@@ -30,10 +30,10 @@ final class MenuBarController: NSObject {
             button.toolTip = L("Codex 用量监控", "Codex usage monitor")
         }
 
-        let rootView = ContentView(onOpenSettings: { [weak self] in
+        let content = ContentView(onOpenSettings: { [weak self] in
             self?.showSettingsWindow()
         }).environmentObject(model)
-        let hosting = NSHostingController(rootView: rootView)
+        let hosting = NSHostingController(rootView: Self.wrapForTesting(content))
         popover = NSPopover()
         popover.contentSize = NSSize(width: 400, height: 760)
         popover.behavior = .transient
@@ -52,43 +52,83 @@ final class MenuBarController: NSObject {
             Task { @MainActor in self?.updateTitle() }
         }
         updateTitle()
+
+        // 仅用于本机 UI 回归截图：不影响正常启动。
+        if ProcessInfo.processInfo.environment["CODEXRESET_SHOW_PANEL"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.showPanelForTesting()
+            }
+        }
+        if ProcessInfo.processInfo.environment["CODEXRESET_SHOW_SETTINGS"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                self?.showSettingsWindow()
+            }
+        }
+    }
+
+    /// 仅用于本机 UI 回归截图：把 SwiftUI 的 colorScheme 也固定，
+    /// 避免系统深色时只改背景导致文字对比度错误。正常运行时原样返回。
+    private static func wrapForTesting<V: View>(_ view: V) -> AnyView {
+        switch ProcessInfo.processInfo.environment["CODEXRESET_APPEARANCE"]?.lowercased() {
+        case "dark": return AnyView(view.environment(\.colorScheme, .dark))
+        case "light": return AnyView(view.environment(\.colorScheme, .light))
+        default: return AnyView(view)
+        }
+    }
+
+    private func showPanelForTesting() {
+        guard let button = statusItem.button else { return }
+        if !popover.isShown {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func updateTitle() {
         guard let button = statusItem.button else { return }
 
-        // 用量窗口（5小时）决定状态栏饼图与百分比
         guard model.connectionMode != "connecting",
               model.connectionMode != "none",
-              let primary = model.rateLimits?.rateLimits.primary else {
+              let quota = model.quotaStatus else {
             button.image = nil
             switch model.connectionMode {
             case "none":
                 button.title = "Codex ⚠️"
+                button.toolTip = model.lastError ?? L("CodexReset 未连接", "CodexReset is not connected")
             default:
                 button.title = "Codex…"
             }
             return
         }
 
-        let used = primary.usedPercent
-        if used >= 100 {
-            // 已到上限：红色满环 + 恢复倒计时
-            button.image = usageRingImage(percent: used)
+        let primaryLeft = max(0, 100 - (quota.main.primary?.usedPercent ?? 0))
+        let secondaryLeft = max(0, 100 - (quota.main.secondary?.usedPercent ?? 0))
+        button.toolTip = L(
+            "Codex 用量监控\n5小时剩余 \(primaryLeft)%\n每周剩余 \(secondaryLeft)%\n后端许可：\(quota.ordinaryUsageAllowed.map { $0 ? "允许" : "等待" } ?? "未知")",
+            "Codex usage monitor\n5h left: \(primaryLeft)%\nWeek left: \(secondaryLeft)%\nBackend permission: \(quota.ordinaryUsageAllowed.map { $0 ? "allowed" : "waiting" } ?? "unknown")"
+        )
+
+        if quota.isLimited || quota.ordinaryUsageAllowed == false {
+            // 已到上限：空环 + 恢复倒计时
+            button.image = usageRingImage(percent: 0, forcedColor: .systemRed)
             if let countdown = model.countdownText() {
                 button.title = "⏳ \(countdown)"
             } else {
                 button.title = "⏳ " + L("已到上限", "limit reached")
             }
+        } else if quota.ordinaryUsageAllowed == nil {
+            button.image = usageRingImage(percent: quota.remainingPercent, forcedColor: .systemGray)
+            button.title = "Codex ?"
         } else {
-            // 正常：用量进度环 + 百分比
-            button.image = usageRingImage(percent: used)
-            button.title = "\(used)%"
+            // 正常：剩余额度环 + 剩余百分比
+            button.image = usageRingImage(percent: quota.remainingPercent)
+            button.title = "\(quota.remainingPercent)%"
         }
     }
 
-    /// 绘制用量进度环（深/浅菜单栏均清晰）：灰底环 + 彩色用量弧
-    private func usageRingImage(percent: Int) -> NSImage {
+    /// 绘制剩余额度进度环（深/浅菜单栏均清晰）：灰底环 + 彩色剩余弧
+    private func usageRingImage(percent: Int, forcedColor: NSColor? = nil) -> NSImage {
         let pct = min(max(percent, 0), 100)
         // 2 倍尺寸绘制，缩小后更锐利
         let backing = NSImage(size: NSSize(width: 36, height: 36))
@@ -102,10 +142,9 @@ final class MenuBarController: NSObject {
         NSColor.tertiaryLabelColor.setStroke()
         track.stroke()
 
-        if pct > 0 {
-            let arcColor: NSColor = pct >= 100
-                ? .systemRed
-                : (pct >= 80 ? .systemOrange : .systemGreen)
+        if pct > 0 || forcedColor != nil {
+            let arcColor: NSColor = forcedColor
+                ?? (pct <= 20 ? .systemRed : (pct <= 50 ? .systemOrange : .systemGreen))
             let frac = CGFloat(pct) / 100.0
             let arc = NSBezierPath()
             arc.lineWidth = lineWidth
@@ -128,7 +167,9 @@ final class MenuBarController: NSObject {
     /// 打开独立设置窗口（右上角齿轮）：只创建一次，再次点击时前置
     private func showSettingsWindow() {
         if settingsWindow == nil {
-            let hosting = NSHostingController(rootView: SettingsPanelView().environmentObject(model))
+            let hosting = NSHostingController(
+                rootView: Self.wrapForTesting(SettingsPanelView().environmentObject(model))
+            )
             if #available(macOS 13.0, *) {
                 hosting.sizingOptions = [.preferredContentSize]
             }

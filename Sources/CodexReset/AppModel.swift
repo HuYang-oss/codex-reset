@@ -28,6 +28,7 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var logLines: [LogEntry] = []
+    @Published var logArchiveError: String?
     @Published var autoContinue: Bool {
         didSet {
             UserDefaults.standard.set(autoContinue, forKey: "autoContinue")
@@ -49,6 +50,7 @@ final class AppModel: ObservableObject {
         didSet { updateIdleSleepPrevention() }
     }
     @Published private(set) var isAutomating = false
+    @Published private(set) var lastBatchWasAutomatic = true
     /// 语言设置：system / zh / en（切换后写回 UserDefaults 并通过 objectWillChange 触发界面刷新）
     @Published var language: String {
         didSet {
@@ -75,6 +77,7 @@ final class AppModel: ObservableObject {
     private let idleSleepManager = IdleSleepManager()
     private let handledFailures = HandledFailures()
     private let resumeRetries = ResumeRetryTracker()
+    let activityLogStore = ActivityLogStore()
     private var client: AppServerClient?
     private var timer: Timer?
     private var reconnectTimer: Timer?
@@ -85,6 +88,7 @@ final class AppModel: ObservableObject {
 
     // 断线重连状态：只针对本地 app-server，不影响 Codex 桌面 app 或其他 Agent。
     private var isConnecting = false
+    private var isShuttingDown = false
     private var reconnectAttempt = 0
     private var nextReconnectAt = Date.distantPast
     private var hasLoggedConnectionFailure = false
@@ -134,6 +138,16 @@ final class AppModel: ObservableObject {
     // MARK: - 启动
 
     func start() {
+        do {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "MM-dd HH:mm:ss"
+            logLines = try activityLogStore.recent(limit: 200).map { entry in
+                LogEntry(time: formatter.string(from: entry.timestamp), zh: entry.zh, en: entry.en)
+            }
+            try? activityLogStore.prune()
+        } catch {
+            logArchiveError = "\(error)"
+        }
         appendLog("CodexReset 启动，CODEX_HOME=\(codexHome)", "CodexReset started, CODEX_HOME=\(codexHome)")
         _ = screenLockMonitor.isLocked
         refreshPausedThreads()
@@ -225,6 +239,7 @@ final class AppModel: ObservableObject {
     }
 
     private func shutdownConnections() {
+        isShuttingDown = true
         automationGeneration += 1
         client?.close()
         client = nil
@@ -236,10 +251,16 @@ final class AppModel: ObservableObject {
     }
 
     private func startOwnServerFallback() async -> Bool {
+        guard !isShuttingDown else { return false }
         do {
             let own = try manager.startOwnServer()
             do {
                 try await own.initialize()
+                own.onTransportClosed = { [weak self] _ in
+                    Task { @MainActor in
+                        self?.handleConnectionFailure(AppServerClient.ClientError.closed)
+                    }
+                }
                 client = own
                 connectionMode = "own-server"
                 resetReconnectState()
@@ -314,13 +335,17 @@ final class AppModel: ObservableObject {
     }
 
     private func handleConnectionFailure(_ error: Error) {
+        guard !isShuttingDown else { return }
+        // 传输层回调和轮询 catch 可能同时到达；已进入重连状态时只保留一个计时器。
+        if client == nil && connectionMode == "reconnecting" { return }
         if !hasLoggedConnectionFailure {
             hasLoggedConnectionFailure = true
             appendLog("app-server 连接异常，将自动重试: \(error)",
                       "app-server connection failed; retrying automatically: \(error)")
         }
-        client?.close()
+        let failedClient = client
         client = nil
+        failedClient?.close()
         manager.stopOwnServer()
         connectionMode = "reconnecting"
         scheduleReconnect()
@@ -537,6 +562,7 @@ final class AppModel: ObservableObject {
 
         autoContinueRunning = true
         isAutomating = true
+        lastBatchWasAutomatic = true
         let generation = automationGeneration
         defer {
             autoContinueRunning = false
@@ -605,6 +631,7 @@ final class AppModel: ObservableObject {
             return
         }
         isAutomating = true
+        lastBatchWasAutomatic = false
         let generation = automationGeneration
         defer { isAutomating = false }
         for paused in targets {
@@ -649,17 +676,31 @@ final class AppModel: ObservableObject {
             notify(title: "Codex 已收到指令，但执行未成功",
                    body: "「\(paused.title)」\n\(outcome.detail)")
         case .uncertain:
-            if let failedTurnId {
-                resumeRetries.recordAttempt(threadId: paused.threadId, failedTurnId: failedTurnId)
-            }
+            // 结果不确定时绝不再自动发送；保留人工“立即继续”入口。
+            recordHandled(paused.threadId, failedTurnId)
             notify(title: "Codex 发送结果未确认",
-                   body: "「\(paused.title)」\n\(outcome.detail)\n已停止自动重试，等待本地记录核对。")
+                   body: "「\(paused.title)」\n\(outcome.detail)\n已停止自动重试。请人工确认后手动继续。")
         case .deferredLocked, .deferredBusy:
             appendLog("「\(paused.title)」暂缓：\(outcome.detail)",
                       "\(paused.title) deferred: \(outcome.detail)")
         case .notSent:
-            appendLog("「\(paused.title)」未发送：\(outcome.detail)",
-                      "\(paused.title) not sent: \(outcome.detail)")
+            // 明确未提交才允许有界重试；连接未建立时不消耗重试额度。
+            if client != nil, let failedTurnId {
+                let attempts = resumeRetries.recordAttempt(
+                    threadId: paused.threadId, failedTurnId: failedTurnId
+                )
+                if attempts >= ResumeRetryTracker.maxAttempts {
+                    notify(title: "Codex 自动恢复已停止",
+                           body: "「\(paused.title)」连续 \(attempts) 次未能提交，已停止自动重试。\n\(outcome.detail)")
+                    recordHandled(paused.threadId, failedTurnId)
+                } else {
+                    appendLog("「\(paused.title)」未发送，已记录第 \(attempts)/\(ResumeRetryTracker.maxAttempts) 次尝试：\(outcome.detail)",
+                              "\(paused.title) not sent (attempt \(attempts)/\(ResumeRetryTracker.maxAttempts)): \(outcome.detail)")
+                }
+            } else {
+                appendLog("「\(paused.title)」未发送：\(outcome.detail)",
+                          "\(paused.title) not sent: \(outcome.detail)")
+            }
         case .needsHuman:
             recordHandled(paused.threadId, failedTurnId)
             notify(title: "Codex 自动恢复需要人工处理",
@@ -775,11 +816,27 @@ final class AppModel: ObservableObject {
     // MARK: - 工具
 
     private func appendLog(_ zh: String, _ en: String) {
+        let now = Date()
         let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let stamp = formatter.string(from: Date())
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        let stamp = formatter.string(from: now)
         logLines.append(LogEntry(time: stamp, zh: zh, en: en))
-        if logLines.count > 100 { logLines.removeFirst(logLines.count - 100) }
+        if logLines.count > 1000 { logLines.removeFirst(logLines.count - 1000) }
+        do {
+            try activityLogStore.append(StoredLogEntry(timestamp: now, zh: zh, en: en), now: now)
+            logArchiveError = nil
+        } catch {
+            logArchiveError = "\(error)"
+        }
+    }
+
+    func openLogFolder() {
+        try? FileManager.default.createDirectory(
+            at: activityLogStore.directoryURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        NSWorkspace.shared.open(activityLogStore.directoryURL)
     }
 
     /// 通过 osascript 发通知，标题/正文走 argv，不拼接进 AppleScript 源码，

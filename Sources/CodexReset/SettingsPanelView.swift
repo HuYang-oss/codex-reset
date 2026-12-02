@@ -3,6 +3,8 @@ import SwiftUI
 /// 独立设置窗口内容（右上角齿轮打开，避免在面板内做遮罩）
 struct SettingsPanelView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: AppPalette { AppPalette(scheme: colorScheme) }
     /// 是否在概览中显示「全部对话」模块
     @AppStorage("showAllThreads") private var showAllThreads = true
 
@@ -11,15 +13,15 @@ struct SettingsPanelView: View {
             HStack {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 15))
-                    .foregroundStyle(Color(red: 0.72, green: 0.33, blue: 0.10))
+                    .foregroundStyle(palette.accent)
                 Text(L("设置", "Settings"))
                     .font(.headline)
             }
             settingsCard
         }
         .padding(16)
-        .frame(width: 340)
-        .background(Color(red: 0.95, green: 0.945, blue: 0.93))
+        .frame(width: 360)
+        .background(palette.background)
     }
 
     /// 语言选择绑定到 AppModel.language（切换后经 objectWillChange 刷新全界面）
@@ -46,7 +48,7 @@ struct SettingsPanelView: View {
                     "Show all chats in Overview so any chat can be selected for auto-continue."))
 
             Divider()
-                .overlay(Color.black.opacity(0.05))
+                .overlay(palette.divider)
 
             // 语言
             HStack(spacing: 10) {
@@ -63,7 +65,7 @@ struct SettingsPanelView: View {
             }
 
             Divider()
-                .overlay(Color.black.opacity(0.05))
+                .overlay(palette.divider)
 
             // Scoped idle-sleep prevention for selected waiting/running chats
             VStack(alignment: .leading, spacing: 4) {
@@ -98,22 +100,48 @@ struct SettingsPanelView: View {
             }
 
             Divider()
-                .overlay(Color.black.opacity(0.05))
+                .overlay(palette.divider)
 
             Text(L("CodexReset 只读取本地状态库，不会修改 ~/.codex/config.toml。继续对话通过本机 app-server 完成。",
                    "CodexReset only reads local state and never modifies ~/.codex/config.toml. Continuations go through the local app-server."))
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+                .overlay(palette.divider)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(L("诊断", "Diagnostics"))
+                        .font(.caption)
+                        .fontWeight(.medium)
+                    Spacer()
+                    Button(L("打开日志文件夹", "Open log folder")) {
+                        model.openLogFolder()
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.link)
+                }
+                Text(model.diagnosticsText())
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(L("Goal 仅保存状态，不保存 objective 文本。",
+                       "Only Goal status is kept in memory; objective text is not stored."))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
         }
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.white)
+                .fill(palette.card)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.black.opacity(0.07), lineWidth: 1)
+                .strokeBorder(palette.border, lineWidth: 1)
         )
     }
 }

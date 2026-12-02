@@ -1,11 +1,11 @@
 import SwiftUI
 
-/// 强调橙：浅色主题下的主色（按钮/恢复时间高亮），保证白字按钮对比与文字可读
-private let highlightOrange = Color(red: 0.72, green: 0.33, blue: 0.10)
-
-/// 主面板：单屏展示用量、倒计时、暂停对话与操作（浅色轻拟物主题）
+/// 主面板：单屏展示用量、倒计时、暂停对话与操作。
+/// 颜色跟随系统浅色/深色；中文文案保留。
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: AppPalette { AppPalette(scheme: colorScheme) }
     /// 右上角「设置」回调（由 MenuBarController 注入：打开独立设置窗口）
     private let onOpenSettings: (() -> Void)?
     /// 全部对话模块展开状态（默认收起）
@@ -14,6 +14,8 @@ struct ContentView: View {
     @State private var commandExpanded = false
     /// 当前 Tab：0=概览 1=用量历史 2=日志
     @State private var selectedTab = 0
+    /// 搜索标题或项目路径
+    @State private var searchText = ""
     /// 是否在概览中显示「全部对话」模块
     @AppStorage("showAllThreads") private var showAllThreads = true
 
@@ -26,6 +28,7 @@ struct ContentView: View {
             header
             // 用量摘要固定在顶部，切换 Tab 时仍保留
             usageSection
+            searchField
             Divider()
             Picker("", selection: $selectedTab) {
                 Text(L("概览", "Overview")).tag(0)
@@ -41,9 +44,7 @@ struct ContentView: View {
         }
         .padding(14)
         .frame(width: 380, height: 720, alignment: .top)
-        // 浅色主题：全不透明浅色背景
-        .background(Color(red: 0.95, green: 0.945, blue: 0.93))
-        .preferredColorScheme(.light)
+        .background(palette.background)
         .onAppear { model.refreshAllThreads() }
     }
 
@@ -190,23 +191,52 @@ struct ContentView: View {
         }
     }
 
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField(L("搜索对话或项目路径", "Search chats or project paths"), text: $searchText)
+                .textFieldStyle(.plain)
+                .font(.caption)
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(L("清除搜索", "Clear search"))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(palette.inset)
+        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+
     private var statusColor: Color {
-        guard let primary = model.rateLimits?.rateLimits.primary else { return .gray }
-        return primary.usedPercent >= 100 ? .red : (primary.usedPercent >= 80 ? .orange : .green)
+        guard let quota = model.quotaStatus else { return .gray }
+        if quota.isLimited || quota.ordinaryUsageAllowed == false { return .red }
+        return quota.worstUsedPercent >= 80 ? .orange : .green
     }
 
     private var statusText: String {
-        guard let rl = model.rateLimits else {
+        guard let quota = model.quotaStatus else {
             return model.lastError ?? L("连接中…", "Connecting…")
         }
-        let used = rl.rateLimits.primary?.usedPercent ?? 0
-        if used >= 100 {
+        if quota.ordinaryUsageAllowed == nil {
+            return L("额度状态未知 · 暂停自动恢复", "Quota unknown · auto-resume paused")
+        }
+        if quota.isLimited || quota.ordinaryUsageAllowed == false {
             if let cd = model.countdownText() {
                 return L("已到用量上限 · \(cd)后恢复", "Usage limit reached · resets in \(cd)")
             }
             return L("已到用量上限", "Usage limit reached")
         }
-        return L("用量正常", "Usage OK")
+        return L("用量正常 · 剩余 \(quota.remainingPercent)%", "Usage OK · \(quota.remainingPercent)% remaining")
     }
 
     // MARK: - 用量（固定显示在顶部）
@@ -214,8 +244,8 @@ struct ContentView: View {
     private var usageSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let rl = model.rateLimits {
-                windowBar(title: L("5小时用量", "5h usage"), window: rl.rateLimits.primary, color: .orange)
-                windowBar(title: L("1周用量", "1 week"), window: rl.rateLimits.secondary, color: .blue)
+                windowBar(title: L("5小时剩余", "5h left"), window: rl.rateLimits.primary, color: .orange)
+                windowBar(title: L("每周剩余", "Week left"), window: rl.rateLimits.secondary, color: .blue)
                 HStack {
                     Text(L("计划：", "Plan: ") + (rl.rateLimits.planType ?? "?"))
                     Spacer()
@@ -225,6 +255,13 @@ struct ContentView: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                if let quota = model.quotaStatus {
+                    Text(quota.ordinaryUsageAllowed == true
+                         ? L("后端许可：允许（自动恢复仍会二次确认）", "Backend permission: allowed (auto-resume still double-checks)")
+                         : L("后端许可：等待/未知（不会自动发送）", "Backend permission: waiting/unknown (no auto-send)"))
+                        .font(.caption2)
+                        .foregroundStyle(quota.ordinaryUsageAllowed == true ? Color.green : Color.orange)
+                }
             } else {
                 HStack {
                     ProgressView().controlSize(.small)
@@ -235,21 +272,22 @@ struct ContentView: View {
     }
 
     private func windowBar(title: String, window: RateLimitWindow?, color: Color) -> some View {
-        let percent = window?.usedPercent ?? 0
+        let used = window?.usedPercent ?? 0
+        let remaining = max(0, 100 - used)
         return HStack(spacing: 8) {
             Text(title)
                 .font(.caption)
-                .frame(width: 64, alignment: .leading)
-            ProgressView(value: Double(percent), total: 100)
-                .tint(percent >= 100 ? .red : color)
-            Text("\(percent)%")
+                .frame(width: 74, alignment: .leading)
+            ProgressView(value: Double(remaining), total: 100)
+                .tint(used >= 100 ? .red : (used >= 80 ? .orange : color))
+            Text("\(remaining)%")
                 .font(.caption)
                 .monospacedDigit()
                 .frame(width: 38, alignment: .trailing)
             Text(resetText(window))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(width: 92, alignment: .trailing)
+                .frame(width: 84, alignment: .trailing)
         }
     }
 
@@ -262,6 +300,14 @@ struct ContentView: View {
     }
 
     // MARK: - 暂停对话（按项目分组）
+
+    private var filteredPaused: [PausedThread] {
+        ThreadSearch.filter(model.pausedThreads, query: searchText)
+    }
+
+    private var filteredAll: [PausedThread] {
+        ThreadSearch.filter(model.allThreads, query: searchText)
+    }
 
     /// 按项目路径分组，保留「最新在前」的原始顺序
     private func groupByProject(_ threads: [PausedThread]) -> [(name: String, threads: [PausedThread])] {
@@ -281,12 +327,14 @@ struct ContentView: View {
     private var pausedSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(L("暂停的对话（\(model.pausedThreads.count)）", "Paused chats (\(model.pausedThreads.count))"))
+                Text(searchText.isEmpty
+                     ? L("暂停的对话（\(model.pausedThreads.count)）", "Paused chats (\(model.pausedThreads.count))")
+                     : L("暂停的对话（\(filteredPaused.count)/\(model.pausedThreads.count)）", "Paused chats (\(filteredPaused.count)/\(model.pausedThreads.count))"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                if !model.pausedThreads.isEmpty {
-                    let pausedIds = Set(model.pausedThreads.map { $0.threadId })
+                if !filteredPaused.isEmpty {
+                    let pausedIds = Set(filteredPaused.map { $0.threadId })
                     Button(pausedIds.isSubset(of: model.selectedThreadIds)
                            ? L("取消全选", "Clear all")
                            : L("全选", "Select all")) {
@@ -301,6 +349,10 @@ struct ContentView: View {
             }
             if model.pausedThreads.isEmpty {
                 Text(L("未找到因用量暂停的对话", "No usage-paused chats found"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if filteredPaused.isEmpty {
+                Text(L("没有匹配的暂停对话", "No paused chats match the search"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -319,7 +371,7 @@ struct ContentView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(groupByProject(model.pausedThreads).enumerated()), id: \.offset) { _, group in
+                        ForEach(Array(groupByProject(filteredPaused).enumerated()), id: \.offset) { _, group in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(group.name)
                                     .font(.caption)
@@ -350,7 +402,9 @@ struct ContentView: View {
                         Image(systemName: allExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(.secondary)
-                        Text(L("全部对话（\(model.allThreads.count)）", "All chats (\(model.allThreads.count))"))
+                        Text(searchText.isEmpty
+                             ? L("全部对话（\(model.allThreads.count)）", "All chats (\(model.allThreads.count))")
+                             : L("全部对话（\(filteredAll.count)/\(model.allThreads.count)）", "All chats (\(filteredAll.count)/\(model.allThreads.count))"))
                             .font(.caption)
                             .fontWeight(.semibold)
                             .foregroundStyle(.secondary)
@@ -364,8 +418,8 @@ struct ContentView: View {
 
                 Spacer()
 
-                if allExpanded, !model.allThreads.isEmpty {
-                    let allIds = Set(model.allThreads.map { $0.threadId })
+                if allExpanded, !filteredAll.isEmpty {
+                    let allIds = Set(filteredAll.map { $0.threadId })
                     Button(allIds.isSubset(of: model.selectedThreadIds)
                            ? L("取消全选", "Clear all")
                            : L("全选", "Select all")) {
@@ -382,7 +436,7 @@ struct ContentView: View {
             if allExpanded {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(groupByProject(model.allThreads).enumerated()), id: \.offset) { _, group in
+                        ForEach(Array(groupByProject(filteredAll).enumerated()), id: \.offset) { _, group in
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(group.name)
                                     .font(.caption)
@@ -417,12 +471,15 @@ struct ContentView: View {
                 Text(paused.title)
                     .font(.subheadline)
                     .lineLimit(1)
+                if let goal = model.goalStatuses[paused.threadId] {
+                    goalBadge(goal)
+                }
                 Spacer(minLength: 4)
                 if showRecovery, let hint = paused.recoveryHint {
                     Text(cleanHint(hint))
                         .font(.caption)
                         .fontWeight(.semibold)
-                        .foregroundStyle(highlightOrange)
+                        .foregroundStyle(palette.accent)
                 }
             }
             .contentShape(Rectangle())
@@ -433,6 +490,35 @@ struct ContentView: View {
             .help(L("双击在 Codex 中打开该对话", "Double-click to open in Codex"))
         }
         .toggleStyle(.checkbox)
+    }
+
+    private func goalBadge(_ status: GoalStatus) -> some View {
+        let text: String
+        let color: Color
+        switch status {
+        case .usageLimited:
+            text = L("Goal 等待额度", "Goal waiting")
+            color = .orange
+        case .active:
+            text = L("Goal 进行中", "Goal active")
+            color = .blue
+        case .paused:
+            text = L("Goal 已暂停", "Goal paused")
+            color = .secondary
+        case .blocked:
+            text = L("Goal 受阻", "Goal blocked")
+            color = .red
+        case .budgetLimited:
+            text = L("Goal 预算", "Goal budget")
+            color = .orange
+        case .complete:
+            text = L("Goal 完成", "Goal complete")
+            color = .green
+        }
+        return Text(text)
+            .font(.caption2)
+            .foregroundStyle(color)
+            .lineLimit(1)
     }
 
     /// 去掉恢复提示末尾的句点，如 "7:27 PM." -> "7:27 PM"
@@ -449,17 +535,11 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color.white)
+                    .fill(palette.card)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white, Color.black.opacity(0.06)],
-                            startPoint: .top, endPoint: .bottom
-                        ),
-                        lineWidth: 1
-                    )
+                    .strokeBorder(palette.border, lineWidth: 1)
             )
     }
 
@@ -483,7 +563,7 @@ struct ContentView: View {
             }
 
             Divider()
-                .overlay(Color.black.opacity(0.05))
+                .overlay(palette.divider)
 
             // 指令输入（默认收起，点标题展开）
             VStack(alignment: .leading, spacing: 6) {
@@ -524,11 +604,13 @@ struct ContentView: View {
                 Task { await model.manualContinue() }
             } label: {
                 HStack(spacing: 6) {
-                    if model.isWorking {
+                    if model.isWorking || model.isAutomating {
                         ProgressView()
                             .controlSize(.small)
                             .tint(.white)
-                        Text(L("继续中…", "Continuing…"))
+                        Text(model.isAutomating && model.lastBatchWasAutomatic
+                             ? L("自动恢复中…", "Auto-resuming…")
+                             : L("继续中…", "Continuing…"))
                     } else {
                         Image(systemName: "paperplane.fill")
                         Text(L("立即继续", "Continue Now"))
@@ -542,15 +624,27 @@ struct ContentView: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [Color(red: 0.86, green: 0.45, blue: 0.15), highlightOrange],
+                                colors: [palette.buttonTop, palette.buttonBottom],
                                 startPoint: .top, endPoint: .bottom
                             )
                         )
                 )
             }
             .buttonStyle(.plain)
-            .disabled(model.isWorking)
-            .opacity(model.isWorking ? 0.75 : 1)
+            .disabled(model.isWorking || model.isAutomating)
+            .opacity((model.isWorking || model.isAutomating) ? 0.75 : 1)
+
+            if model.isAutomating || model.isWorking {
+                Button {
+                    model.stopAutomation()
+                } label: {
+                    Label(L("停止本轮", "Stop this round"), systemImage: "stop.circle")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
         }
     }
 
@@ -566,6 +660,17 @@ struct ContentView: View {
                 Text(L("共 \(model.logLines.count) 条", "\(model.logLines.count) entries"))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                Button(L("打开日志文件夹", "Open log folder")) {
+                    model.openLogFolder()
+                }
+                .font(.caption2)
+                .buttonStyle(.link)
+            }
+            if let error = model.logArchiveError {
+                Text(L("日志写入失败：\(error)", "Log write failed: \(error)"))
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
             }
             if model.logLines.isEmpty {
                 Text(L("暂无日志", "No logs yet"))
@@ -585,7 +690,7 @@ struct ContentView: View {
                 }
                 .frame(maxHeight: 400)
                 .frame(maxWidth: .infinity)
-                .background(Color.black.opacity(0.03))
+                .background(palette.logBackground)
                 .cornerRadius(6)
             }
         }

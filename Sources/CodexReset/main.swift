@@ -49,10 +49,29 @@ if CommandLine.arguments.contains("--query") {
     dispatchMain()
 }
 
+// 只读诊断：检查桌面端前台窗口、输入框和草稿状态；不点击、不输入。
+if CommandLine.arguments.contains("--gui-preflight") {
+    Task { @MainActor in
+        print(GUIContinuation.preflightReport())
+        exit(0)
+    }
+    dispatchMain()
+}
+
 // 菜单栏应用入口（无 Dock 图标）。
 // 顶层代码运行在主线程，用 assumeIsolated 满足 Swift 6 的 MainActor 隔离检查。
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+
+// 仅用于本机 UI 回归截图：不影响正常启动。
+if let appearance = ProcessInfo.processInfo.environment["CODEXRESET_APPEARANCE"]?.lowercased() {
+    switch appearance {
+    case "dark": app.appearance = NSAppearance(named: .darkAqua)
+    case "light": app.appearance = NSAppearance(named: .aqua)
+    default: break
+    }
+}
+
 let appDelegate = AppDelegate()
 app.delegate = appDelegate
 

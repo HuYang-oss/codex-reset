@@ -29,88 +29,9 @@ struct ResumeOutcome: Equatable {
     var didSubmit: Bool { kind == .confirmed || kind == .deliveredTurnFailed }
 }
 
-/// GUI 自动化回退（最后手段）：深链打开目标对话，验证窗口标题，
-/// 再通过辅助功能点击输入框、粘贴指令并回车。成功与否由本地回执确认。
+/// 辅助功能权限检测、系统设置跳转与通知脚本。
+/// 实际 GUI 输入在 `GUIContinuation` 中完成（会先拒绝非空草稿）。
 struct AppleScriptAutomation {
-    static func sendContinue(threadId: String,
-                             command: String,
-                             expectedTitle: String,
-                             desktopApp: CodexRuntime.DesktopApp) throws {
-        guard ThreadID.isValid(threadId),
-              let scheme = desktopApp.urlScheme,
-              let url = URL(string: "\(scheme)://threads/\(threadId)") else {
-            throw JSONRPCError(code: -1, message: "无效的线程 ID 或 deep link", data: nil)
-        }
-        guard !ScreenLockMonitor.isSessionLocked() else {
-            throw JSONRPCError(code: -1, message: "屏幕已锁定，未执行 GUI 输入", data: nil)
-        }
-        guard hasAccessibilityPermission() else {
-            throw JSONRPCError(code: -1, message: "辅助功能未授权", data: nil)
-        }
-        guard !expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw JSONRPCError(code: -1, message: "目标对话标题为空", data: nil)
-        }
-        guard NSWorkspace.shared.open(url) else {
-            throw JSONRPCError(code: -1, message: "无法打开目标对话", data: nil)
-        }
-        Thread.sleep(forTimeInterval: 3.0)
-
-        // 剪贴板只在本事务内使用，结束后恢复用户原内容。
-        let pasteboard = NSPasteboard.general
-        let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = pasteboard.pasteboardItems?.map { item in
-            item.types.compactMap { type in
-                item.data(forType: type).map { (type, $0) }
-            }
-        } ?? []
-        defer {
-            pasteboard.clearContents()
-            let items = savedItems.map { contents -> NSPasteboardItem in
-                let item = NSPasteboardItem()
-                for (type, data) in contents { item.setData(data, forType: type) }
-                return item
-            }
-            if !items.isEmpty { pasteboard.writeObjects(items) }
-        }
-        pasteboard.clearContents()
-        pasteboard.setString(command, forType: .string)
-
-        // 指令走剪贴板；标题走 argv，二者都不拼接进 AppleScript 源码。
-        // 在输入前再次校验前台窗口标题，避免用户切走后把指令发到别的对话。
-        let normalizedTitle = ChatTitleIdentity.normalized(expectedTitle)
-        let script = """
-        on run argv
-            set expectedTitle to item 1 of argv
-            tell application id "\(desktopApp.bundleIdentifier)" to activate
-            delay 2.0
-            tell application "System Events"
-                tell process "\(desktopApp.processName)"
-                    set frontmost to true
-                    delay 0.3
-                    set currentTitle to name of front window
-                    if currentTitle does not contain expectedTitle then error "目标对话标题不匹配，已取消输入"
-                    try
-                        set win to front window
-                        set p to position of win
-                        set s to size of win
-                        set cx to (item 1 of p) + (item 1 of s) / 2
-                        set cy to (item 2 of p) + (item 2 of s) - 55
-                        click at {cx, cy}
-                    end try
-                end tell
-                delay 0.6
-                keystroke "v" using command down
-                delay 0.5
-                key code 36 using command down
-            end tell
-        end run
-        """
-        try runAppleScript(script, arguments: [normalizedTitle])
-    }
-
-    static func activateApp(bundleIdentifier: String) throws {
-        try runAppleScript(#"tell application id "\#(bundleIdentifier)" to activate"#)
-    }
-
     /// 检测辅助功能权限
     static func hasAccessibilityPermission() -> Bool {
         AXIsProcessTrusted()
@@ -341,12 +262,26 @@ final class AutoContinueEngine {
                                 detail: "无法建立发送回执基线，拒绝盲发: \(error)", goal: goalOutcome))
         }
         do {
-            try AppleScriptAutomation.sendContinue(
-                threadId: threadId, command: command,
-                expectedTitle: title, desktopApp: desktopApp
-            )
-            onLog?("已通过 GUI 兜底发送「\(command)」，等待本地回执确认",
-                   "Sent \"\(command)\" through GUI fallback; waiting for a local receipt")
+            try await MainActor.run {
+                try GUIContinuation.sendContinue(
+                    threadId: threadId, command: command,
+                    expectedTitle: title, desktopApp: desktopApp
+                )
+            }
+            onLog?("已通过 GUI 兜底提交「\(command)」，等待本地回执确认",
+                   "Submitted \"\(command)\" through GUI fallback; waiting for a local receipt")
+        } catch let guiError as GUISendError {
+            switch guiError {
+            case .draft(let message):
+                return finish(.init(kind: .needsHuman, turnId: nil,
+                                    detail: "GUI 拒绝输入：\(message)", goal: goalOutcome))
+            case .preflight(let message):
+                return finish(.init(kind: .notSent, turnId: nil,
+                                    detail: "GUI 预检失败：\(message)", goal: goalOutcome))
+            case .inputUncertain(let message):
+                return finish(.init(kind: .uncertain, turnId: nil,
+                                    detail: "GUI 输入后状态未知：\(message)", goal: goalOutcome))
+            }
         } catch {
             return finish(.init(kind: .notSent, turnId: nil,
                                 detail: "GUI 发送失败: \(error)", goal: goalOutcome))
