@@ -76,6 +76,8 @@ let appDelegate = AppDelegate()
 app.delegate = appDelegate
 
 MainActor.assumeIsolated {
+    // LSUIElement App 需要显式主菜单，标准编辑快捷键才能经 responder chain 生效。
+    AppMainMenu.install()
     let model = AppModel()
     globalModel = model
     let menuBarController = MenuBarController(model: model)

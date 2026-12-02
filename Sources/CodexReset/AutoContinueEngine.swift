@@ -98,6 +98,10 @@ final class AutoContinueEngine {
             return finish(.init(kind: .needsHuman, turnId: nil,
                                 detail: "无效的线程 ID", goal: .notNeeded))
         }
+        guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return finish(.init(kind: .needsHuman, turnId: nil,
+                                detail: "指令为空，未发送", goal: .notNeeded))
+        }
 
         // 1) Goal 状态：只自动恢复 usage_limited。
         let goalRecord: GoalRecord?

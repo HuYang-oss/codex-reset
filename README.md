@@ -58,6 +58,11 @@ several agents/projects at once, that's a lot of babysitting.
   never overwritten or submitted. Delivery is confirmed from the history
   DB/rollout before the chat is marked handled. `--gui-preflight` reports the
   current window/composer/draft state read-only.
+- **Native multi-line command editor** — full-width, 3–4 lines by default,
+  grows with content up to a cap then scrolls internally; automatic wrapping,
+  multi-line paste, Chinese IME, Enter for newline, autosave, and Clear /
+  Reset-to-default. Standard ⌘A/C/V/X/Z and ⇧⌘Z work in both the editor and
+  search field through a native Edit menu and the responder chain.
 - **Search and selection** — search titles/project paths; selections persist
   across restarts; manual continue, stop-this-round, custom command.
 - **Light/dark native UI** — Simplified Chinese interface, adaptive palette,
@@ -155,15 +160,29 @@ The setting does not change system-wide macOS sleep preferences; it uses a tempo
 |---|---|
 | Auto-resume on/off | panel toggle `用量恢复后自动继续` |
 | Prevent idle sleep while selected tasks wait/run | Settings gear → `等待恢复时防止睡眠` (off by default) |
-| Command sent | panel `指令` field (default `继续`) |
+| Command sent | panel `指令` multi-line editor (default `继续`); Enter inserts a newline; auto-saved |
+| Clear / restore default command | buttons below the multi-line editor |
 | Which conversations | checkbox list; selection persists across restarts |
 | Search | search field above the tabs (title or project path) |
 | Stop this round | button appears while a recovery batch is running |
+| Editing shortcuts | ⌘A/C/V/X/Z, ⇧⌘Z via the native Edit menu |
 | Codex CLI path | `CODEX_CLI_PATH` env var; otherwise auto-discovered |
 | `CODEX_HOME` | env var overrides `~/.codex` (advanced) |
 | Activity logs | `~/Library/Logs/CodexReset/activity-*.jsonl` (7 days, 0600) |
 
-CodexReset never writes `~/.codex/config.toml`.
+CodexReset never writes `~/.codex/config.toml`. An empty command is never
+sent; the panel disables “Continue Now” and auto-resume stops until a command
+is entered or the default is restored.
+
+## Editing shortcuts
+
+CodexReset is an `LSUIElement` menu-bar app, so it has no nib main menu. It
+installs a native application + Edit menu (`Undo`, `Redo`, `Cut`, `Copy`,
+`Paste`, `Delete`, `Select All`) and makes the popover key when opened. Menu
+key equivalents travel through AppKit's responder chain to the focused
+`NSTextView`/field editor; there is no global keyboard listener, event tap, or
+private API. The multi-line editor itself is a native `NSTextView` inside an
+`NSScrollView`.
 
 ## Privacy
 
@@ -229,13 +248,20 @@ from fork review:
   composer, and a 22-character unsent draft; it reported
   `wouldRefuseDraft=true` without clicking or typing. This verifies the GUI
   safety gate, not GUI delivery.
-- Installed build (2026-12-03): launchd PID 15641 with its own stdio app-server
-  PID 15648; quota reads succeed after the file-credential-store fix; other
-  Codex/VS Code/exec-server PIDs unchanged; `config.toml` hash unchanged.
+- Targeted real-keyboard test on the isolated test app (identical binary,
+  `CGEvent.postToPid` so events cannot reach production/ChatGPT):
+  multi-line editor passed ⌘A/C/V/X/Z, ⇧⌘Z, Enter-newline, multi-line paste,
+  Chinese text insertion, auto-save, Clear/Reset and relaunch restore; search
+  field passed the same standard shortcuts. 12-line paste grew the editor to
+  the 132 pt cap (internal scroll).
+- Installed build (2026-12-03 01:50): launchd PID 35452 with its own stdio
+  app-server PID 35467; quota reads succeed; selected chat count remained 1;
+  command was empty at install and remains empty (not overwritten); empty
+  command now blocks sending. Final install preserved the pre-editor
+  `config.toml` hash (`61b864…`); CodexReset has no config-writing path.
 - **Not yet live-verified:** an actual quota reset resuming a real task; GUI
-  fallback delivery to a real disposable chat (needs Accessibility and user
-  consent); lock-screen deferral on a real lock; weekly reset; multi-day
-  resource use.
+  fallback delivery to a real disposable chat; lock-screen deferral on a real
+  lock; weekly reset; multi-day resource use.
 
 ### Known caveats
 
@@ -252,8 +278,15 @@ from fork review:
   the composer; live validation on a disposable chat is required.
 - Automatic screen-lock prevention is intentionally not implemented. The app
   only detects locks and defers GUI input.
- - Rollback: keep the pre-install `/Applications/CodexReset.app` backup and the
-  original LaunchAgent state; restore them to return to the previous build.
+- Replacing an ad-hoc-signed build can invalidate its Accessibility grant. The
+  final build currently shows Accessibility as not granted; re-grant it from
+  the panel if GUI fallback is needed. A stable local signing certificate would
+  avoid repeated re-grants but is not enabled by default.
+- An empty command is deliberately not sent; use the multi-line editor's
+  “Reset” button to restore the localized default (`继续` / `Continue`).
+- Rollback: keep the pre-install `/Applications/CodexReset.app` backup and the
+  original LaunchAgent state; the pre-editor 1.0.1 backup and rollback script
+  are also retained in `backup/`.
 - launchd may not have the same login-keychain access as a terminal launch.
   When `~/.codex/auth.json` exists, the private app-server is started with
   `-c cli_auth_credentials_store="file"` (process argument only; no

@@ -150,6 +150,15 @@ final class AppModel: ObservableObject {
             logArchiveError = "\(error)"
         }
         appendLog("CodexReset 启动，CODEX_HOME=\(codexHome)", "CodexReset started, CODEX_HOME=\(codexHome)")
+        accessibilityAuthorized = AppleScriptAutomation.hasAccessibilityPermission()
+        appendLog(
+            accessibilityAuthorized
+                ? "辅助功能：已授权（GUI 兜底可用）"
+                : "辅助功能：未授权（仅 GUI 兜底不可用，本地协议正常）",
+            accessibilityAuthorized
+                ? "Accessibility: granted (GUI fallback available)"
+                : "Accessibility: not granted (GUI fallback unavailable; local protocol works)"
+        )
         _ = screenLockMonitor.isLocked
         refreshPausedThreads()
         refreshAllThreads()
@@ -568,6 +577,11 @@ final class AppModel: ObservableObject {
                       "Goal database is unreadable; auto-resume paused")
             return
         }
+        guard !continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            appendLog("指令为空，跳过自动恢复（请在「指令」中填写或恢复默认）",
+                      "Command is empty; skipping auto-resume")
+            return
+        }
 
         autoContinueRunning = true
         isAutomating = true
@@ -633,6 +647,11 @@ final class AppModel: ObservableObject {
             appendLog("已有恢复操作在进行，忽略重复点击", "Recovery already running; ignoring duplicate click")
             return
         }
+        guard !continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            appendLog("指令为空，未发送", "Command is empty; nothing was sent")
+            notify(title: "CodexReset", body: "指令为空，未发送。请填写指令或点「恢复默认」。")
+            return
+        }
         refreshPausedThreads()
         let targets = selectedTargets()
         guard !targets.isEmpty else {
@@ -651,6 +670,10 @@ final class AppModel: ObservableObject {
     }
 
     private func runOne(paused: PausedThread, failedTurnId: String?, auto: Bool) async {
+        guard !continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            appendLog("指令为空，未发送：\(paused.title)", "Command is empty; not sent: \(paused.title)")
+            return
+        }
         isWorking = true
         appendLog("\(auto ? "自动" : "手动")继续：\(paused.title)",
                   "\(auto ? "Auto" : "Manual") continue: \(paused.title)")
@@ -766,6 +789,20 @@ final class AppModel: ObservableObject {
                        body: "对话 \(entry.threadId) 的额度失败在 \(entry.attempts) 次发送后仍未改变。")
             }
         }
+    }
+
+    /// 清空指令（自动保存；为空时不会自动/手动发送）。
+    func clearContinueCommand() {
+        continueCommand = ""
+        appendLog("已清空指令；自动恢复不会发送，直到重新填写或恢复默认",
+                  "Command cleared; auto-resume will not send until a command is set")
+    }
+
+    /// 恢复当前语言的默认指令（中文「继续」/英文 "Continue"）。
+    func resetContinueCommand() {
+        continueCommand = L("继续", "Continue")
+        appendLog("已恢复默认指令：「\(continueCommand)」",
+                  "Reset command to the default: \"\(continueCommand)\"")
     }
 
     /// 用户主动停止本轮自动/手动恢复。不会强行中断已经在 Codex 中运行的 turn。

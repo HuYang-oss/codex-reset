@@ -12,6 +12,8 @@ struct ContentView: View {
     @State private var allExpanded = false
     /// 自定义指令输入区展开状态（默认收起）
     @State private var commandExpanded = false
+    /// 多行指令编辑器当前高度（3–4 行起步，到上限后内部滚动）
+    @State private var commandEditorHeight: CGFloat = 88
     /// 当前 Tab：0=概览 1=用量历史 2=日志
     @State private var selectedTab = 0
     /// 搜索标题或项目路径
@@ -21,6 +23,19 @@ struct ContentView: View {
 
     init(onOpenSettings: (() -> Void)? = nil) {
         self.onOpenSettings = onOpenSettings
+        // 仅用于本机键盘/GUI 回归：正常启动保持收起。
+        _commandExpanded = State(
+            initialValue: ProcessInfo.processInfo.environment["CODEXRESET_EXPAND_COMMAND"] == "1"
+        )
+    }
+
+    private var commandIsEmpty: Bool {
+        model.continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var commandPreview: String {
+        let singleLine = model.continueCommand.replacingOccurrences(of: "\n", with: " ")
+        return String(singleLine.prefix(80))
     }
 
     var body: some View {
@@ -579,23 +594,70 @@ struct ContentView: View {
                             .fontWeight(.medium)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        if !commandExpanded, !model.continueCommand.isEmpty {
-                            Text(model.continueCommand)
+                        if !commandExpanded, !commandIsEmpty {
+                            Text(commandPreview)
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                                 .lineLimit(1)
-                                .frame(maxWidth: 140, alignment: .trailing)
+                                .frame(maxWidth: 190, alignment: .trailing)
                         }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(L("展开自定义指令", "Show custom command"))
+                .help(L("展开多行指令编辑器", "Show the multi-line command editor"))
 
                 if commandExpanded {
-                    TextField(L("继续", "Continue"), text: $model.continueCommand)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
+                    VStack(alignment: .leading, spacing: 6) {
+                        ZStack(alignment: .topLeading) {
+                            if commandIsEmpty {
+                                Text(L("输入继续指令，支持多行…", "Enter a continuation prompt (multi-line)…"))
+                                    .font(.system(size: NSFont.systemFontSize))
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 8)
+                                    .allowsHitTesting(false)
+                            }
+                            MultilineCommandEditor(
+                                text: $model.continueCommand,
+                                measuredHeight: $commandEditorHeight,
+                                minHeight: 84,
+                                maxHeight: 132
+                            )
+                            .frame(height: commandEditorHeight)
+                        }
+                        .background(palette.inset)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(palette.border, lineWidth: 1)
+                        )
+
+                        HStack(spacing: 8) {
+                            Text(L("Enter 换行 · 自动保存", "Enter for newline · auto-saved"))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                            Button(L("清空", "Clear")) {
+                                model.clearContinueCommand()
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.borderless)
+                            Button(L("恢复默认", "Reset")) {
+                                model.resetContinueCommand()
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.borderless)
+                        }
+
+                        if commandIsEmpty {
+                            Label(L("指令为空，自动恢复不会发送",
+                                    "Command is empty; auto-resume will not send"),
+                                  systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
                 }
             }
 
@@ -631,8 +693,8 @@ struct ContentView: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled(model.isWorking || model.isAutomating)
-            .opacity((model.isWorking || model.isAutomating) ? 0.75 : 1)
+            .disabled(model.isWorking || model.isAutomating || commandIsEmpty)
+            .opacity((model.isWorking || model.isAutomating || commandIsEmpty) ? 0.75 : 1)
 
             if model.isAutomating || model.isWorking {
                 Button {
