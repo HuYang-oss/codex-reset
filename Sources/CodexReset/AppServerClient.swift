@@ -71,7 +71,7 @@ final class AppServerClient {
     /// 协议握手：initialize 请求 + initialized 通知
     func initialize() async throws {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-            ?? "2.0.0"
+            ?? "2.1.0"
         _ = try await request("initialize", params: [
             "clientInfo": ["name": "CodexReset", "version": version],
             "capabilities": ["experimentalApi": true]

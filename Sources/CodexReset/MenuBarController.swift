@@ -2,13 +2,29 @@ import AppKit
 import SwiftUI
 import Combine
 
-/// 面板与菜单栏之间的轻量命令通道。用于 Cmd+F / 面板打开时聚焦搜索。
-final class PanelCommandCenter: ObservableObject {
-    @Published var searchFocusToken = UUID()
+/// 仅用于测试截图的圆角磨砂表面；生产 Popover 使用系统 Liquid Glass，不叠加此层。
+private struct PanelSurface<Content: View>: View {
+    let content: Content
 
-    func requestSearchFocus() {
-        searchFocusToken = UUID()
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
     }
+
+    var body: some View {
+        content
+            .background(.regularMaterial)
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.5)
+            )
+    }
+}
+
+/// 测试截图用无边框窗口；默认 borderless 不能成为 key window，Prominent 按钮会呈非激活样式。
+private final class KeyBorderlessWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }
 
 /// 菜单栏控制器：额度环 + 状态徽标 + 短倒计时或百分比 + 弹出面板。
@@ -17,8 +33,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private let model: AppModel
-    private let panelCommands = PanelCommandCenter()
     private var settingsWindow: NSWindow?
+    private var threadPickerWindow: NSWindow?
     /// 仅用于 UI 回归截图：把面板内容放进普通窗口，避免状态项在副屏/溢出区时无法截取。
     private var testPanelWindow: NSWindow?
     /// 仅用于 UI 回归截图：Popover 的透明锚点窗口。
@@ -49,18 +65,31 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         }
 
         popover = NSPopover()
-        popover.contentSize = NSSize(width: 380, height: 620)
+        popover.contentSize = NSSize(width: 380, height: preferredPanelHeight())
         popover.behavior = .transient
         popover.delegate = self
 
         AppMainMenu.openSettingsHandler = { [weak self] in self?.showSettingsWindow() }
-        AppMainMenu.focusSearchHandler = { [weak self] in self?.showPanelAndFocusSearch() }
+        AppMainMenu.focusSearchHandler = { [weak self] in
+            self?.showThreadPickerWindow(focusSearch: true)
+        }
         AppMainMenu.closeWindowHandler = { [weak self] in self?.closeManagedWindow() }
 
         // 任何模型状态变化后合并刷新一次菜单栏，不再每秒重绘。
         model.objectWillChange
             .sink { [weak self] _ in
                 Task { @MainActor in self?.scheduleTitleRefresh() }
+            }
+            .store(in: &cancellables)
+
+        // 选中任务数变化时，让 Popover 高度贴合内容，避免大块空白。
+        model.$selectedThreadIds
+            .dropFirst()
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.popover.isShown else { return }
+                    self.updatePopoverSize()
+                }
             }
             .store(in: &cancellables)
 
@@ -93,6 +122,11 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
                 self?.showTestPopover()
             }
         }
+        if ProcessInfo.processInfo.environment["CODEXRESET_SHOW_PICKER"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.showThreadPickerWindow()
+            }
+        }
     }
 
     /// 仅用于本机 UI 截图：用透明锚点显示真实 NSPopover，保留系统材质/玻璃效果。
@@ -114,7 +148,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         testPopoverAnchor = anchorWindow
         // 测试截图期间保持显示，避免 transient 因焦点切换自动关闭。
         popover.behavior = .applicationDefined
-        popover.contentSize = NSSize(width: 380, height: 640)
+        popover.contentSize = NSSize(width: 380, height: preferredPanelHeight())
         popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
         NSApp.activate(ignoringOtherApps: true)
         popover.contentViewController?.view.window?.makeKey()
@@ -124,17 +158,23 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     /// 仅用于本机 UI 截图：普通窗口承载与 Popover 相同的内容和尺寸。
     private func showTestPanelWindow() {
         if testPanelWindow == nil {
-            let content = ContentView(
-                onOpenSettings: { [weak self] in self?.showSettingsWindow() },
-                commands: panelCommands
-            )
-            .environmentObject(model)
+            let content = PanelSurface {
+                ContentView(
+                    onOpenSettings: { [weak self] in self?.showSettingsWindow() },
+                    onOpenPicker: { [weak self] in self?.showThreadPickerWindow() }
+                )
+                .environmentObject(model)
+            }
             let hosting = NSHostingController(rootView: Self.wrapForTesting(content))
-            let window = NSWindow(contentViewController: hosting)
-            window.title = L("CodexReset 面板", "CodexReset Panel")
-            window.styleMask = [.titled, .closable, .utilityWindow]
+            let window = KeyBorderlessWindow(contentViewController: hosting)
+            // 测试窗口与生产 Popover 一样不显示标题栏。
+            window.styleMask = [.borderless]
             window.isReleasedWhenClosed = false
-            window.setContentSize(NSSize(width: 380, height: 640))
+            window.isMovableByWindowBackground = true
+            window.backgroundColor = .clear
+            window.isOpaque = false
+            window.hasShadow = true
+            window.setContentSize(NSSize(width: 380, height: preferredPanelHeight()))
             window.center()
             testPanelWindow = window
         }
@@ -160,12 +200,35 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         guard popover.contentViewController == nil else { return }
         let content = ContentView(
             onOpenSettings: { [weak self] in self?.showSettingsWindow() },
-            commands: panelCommands
+            onOpenPicker: { [weak self] in self?.showThreadPickerWindow() }
         )
         .environmentObject(model)
         popover.contentViewController = NSHostingController(
             rootView: Self.wrapForTesting(content)
         )
+    }
+
+    /// 独立的对话选择窗口；从主面板和 ⌘F 打开。
+    private func showThreadPickerWindow(focusSearch: Bool = false) {
+        if popover.isShown { popover.performClose(nil) }
+        let view = ThreadPickerView(
+            onClose: { [weak self] in
+                self?.threadPickerWindow?.close()
+                self?.threadPickerWindow = nil
+            },
+            focusSearchOnAppear: focusSearch
+        )
+        .environmentObject(model)
+        let hosting = NSHostingController(rootView: Self.wrapForTesting(view))
+        let window = NSWindow(contentViewController: hosting)
+        window.title = L("选择对话", "Choose chats")
+        window.styleMask = [.titled, .closable, .utilityWindow]
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 440, height: 540))
+        window.center()
+        threadPickerWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func showPanel() {
@@ -179,28 +242,21 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         popover.contentViewController?.view.window?.makeKey()
     }
 
-    private func showPanelAndFocusSearch() {
-        showPanel()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            self?.panelCommands.requestSearchFocus()
-            self?.popover.contentViewController?.view.window?.makeKey()
-        }
+    private func preferredPanelHeight() -> CGFloat {
+        let tasks = min(model.selectedTaskPresentations.count, 4)
+        let base: CGFloat = tasks == 0 ? 360 : 470
+        let content = base + CGFloat(tasks) * 58
+        let screen = statusItem.button?.window?.screen ?? NSScreen.main
+        let available = screen?.visibleFrame.height ?? 900
+        return min(max(360, content), min(620, available - 80))
     }
 
     private func updatePopoverSize() {
-        let screen = statusItem.button?.window?.screen ?? NSScreen.main
-        let available = screen?.visibleFrame.height ?? 900
-        let maxAllowed = max(360, available - 80)
-        let preferred = min(640, max(600, available - 120))
-        let height = min(preferred, maxAllowed)
-        popover.contentSize = NSSize(width: 380, height: height)
+        popover.contentSize = NSSize(width: 380, height: preferredPanelHeight())
     }
 
     func popoverDidShow(_ notification: Notification) {
         model.setPanelVisible(true)
-        DispatchQueue.main.async { [weak self] in
-            self?.panelCommands.requestSearchFocus()
-        }
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -216,6 +272,11 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     }
 
     private func closeManagedWindow() {
+        if let picker = threadPickerWindow, picker.isKeyWindow {
+            picker.close()
+            threadPickerWindow = nil
+            return
+        }
         if let settingsWindow, settingsWindow.isKeyWindow {
             settingsWindow.performClose(nil)
             return
@@ -225,6 +286,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             return
         }
         settingsWindow?.performClose(nil)
+        threadPickerWindow?.close()
+        threadPickerWindow = nil
     }
 
     // MARK: - Settings

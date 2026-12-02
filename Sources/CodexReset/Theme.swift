@@ -82,11 +82,11 @@ struct AppPalette {
              : Color(red: 0.67, green: 0.13, blue: 0.10)
     }
 
-    /// 额度条：正常跟随强调色，偏低橙色，耗尽红色。
+    /// 额度条：充裕绿色、临界橙色、耗尽红色（与百分比文字双重编码）。
     func quotaBarColor(remaining: Int) -> Color {
-        if remaining <= 0 { return Color(nsColor: .systemRed) }
-        if remaining <= 20 { return Color(nsColor: .systemOrange) }
-        return Color.accentColor
+        if remaining <= 20 { return Color(nsColor: .systemRed) }
+        if remaining < 50 { return Color(nsColor: .systemOrange) }
+        return Color(nsColor: .systemGreen)
     }
 
     /// 状态图标颜色。TaskTone 本身已表达语义，这里只提供系统色。

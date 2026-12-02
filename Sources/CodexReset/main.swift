@@ -62,7 +62,12 @@ if CommandLine.arguments.contains("--gui-preflight") {
 // 菜单栏应用入口（无 Dock 图标）。
 // 顶层代码运行在主线程，用 assumeIsolated 满足 Swift 6 的 MainActor 隔离检查。
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
+// 截图测试模式可强制成为普通 App，以便窗口成为 key window（生产仍为菜单栏 accessory）。
+if ProcessInfo.processInfo.environment["CODEXRESET_FORCE_ACTIVE"] == "1" {
+    app.setActivationPolicy(.regular)
+} else {
+    app.setActivationPolicy(.accessory)
+}
 
 // 仅用于本机 UI 回归截图：不影响正常启动。
 if let appearance = ProcessInfo.processInfo.environment["CODEXRESET_APPEARANCE"]?.lowercased() {
