@@ -75,6 +75,9 @@ final class StdioTransport: AppServerTransport {
 
         var env = ProcessInfo.processInfo.environment
         env["CODEX_HOME"] = codexHome
+        // 不把启动终端的活动线程/会话注入到本 App 的独立 app-server。
+        env.removeValue(forKey: "CODEX_THREAD_ID")
+        env.removeValue(forKey: "CODEX_SESSION_ID")
         let binaryDir = URL(fileURLWithPath: binaryPath).deletingLastPathComponent().path
         env["PATH"] = [
             binaryDir, "/opt/homebrew/bin", "/usr/local/bin",

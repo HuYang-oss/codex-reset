@@ -236,6 +236,10 @@ from fork review:
   Accessibility after each rebuild. The core app-server path does not need it.
 - Goal rows are read read-only; if `goals_1.sqlite` is temporarily unreadable,
   automatic recovery stops rather than guessing. Objective text is not stored.
+- The app-server path writes the resumed turn to the same thread/rollout. If the
+  desktop has the chat open, Codex may hold the writer lock; the app then uses
+  the GUI fallback (if safe) or stops. When the desktop has it closed, reopen
+  the chat to see the new turn.
 - GUI fallback is a last resort. It verifies the front-window title before
   input and requires a local receipt, but it still uses a coordinate click into
   the composer; live validation on a disposable chat is required.

@@ -29,7 +29,8 @@ enum GUIContinuation {
     static func sendContinue(threadId: String,
                              command: String,
                              expectedTitle: String,
-                             desktopApp: CodexRuntime.DesktopApp) throws {
+                             desktopApp: CodexRuntime.DesktopApp,
+                             onWillInput: () -> Void = {}) throws {
         guard ThreadID.isValid(threadId),
               let scheme = desktopApp.urlScheme,
               let url = URL(string: "\(scheme)://threads/\(threadId)") else {
@@ -85,6 +86,9 @@ enum GUIContinuation {
         guard afterFocus.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw GUISendError.draft("Codex 输入框出现未发送内容，已停止输入")
         }
+
+        // 真正输入前落 claim；之后即使崩溃，重启也先核对再决定是否重发。
+        onWillInput()
 
         let pasteboard = NSPasteboard.general
         let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = pasteboard.pasteboardItems?.map { item in

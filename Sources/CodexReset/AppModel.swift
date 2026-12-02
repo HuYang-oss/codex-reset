@@ -121,6 +121,7 @@ final class AppModel: ObservableObject {
         engine.onNeedAccessibility = { [weak self] in
             Task { @MainActor in self?.notifyNeedAccessibility() }
         }
+        engine.retryTracker = resumeRetries
         loadResetHistory()
     }
 
@@ -684,8 +685,21 @@ final class AppModel: ObservableObject {
             appendLog("「\(paused.title)」暂缓：\(outcome.detail)",
                       "\(paused.title) deferred: \(outcome.detail)")
         case .notSent:
-            // 明确未提交才允许有界重试；连接未建立时不消耗重试额度。
-            if client != nil, let failedTurnId {
+            // outcome.claimed 表示引擎已在真正提交前写了持久化 claim；
+            // 未 claim 的明确未提交才在这里补记一次有界重试。
+            if let failedTurnId, outcome.claimed {
+                let attempts = resumeRetries.trackedFailures.first {
+                    $0.threadId == paused.threadId && $0.failedTurnId == failedTurnId
+                }?.attempts ?? 1
+                if attempts >= ResumeRetryTracker.maxAttempts {
+                    notify(title: "Codex 自动恢复已停止",
+                           body: "「\(paused.title)」连续 \(attempts) 次未能提交，已停止自动重试。\n\(outcome.detail)")
+                    recordHandled(paused.threadId, failedTurnId)
+                } else {
+                    appendLog("「\(paused.title)」未提交，已记录 claim（\(attempts)/\(ResumeRetryTracker.maxAttempts)）：\(outcome.detail)",
+                              "\(paused.title) not submitted (claim \(attempts)/\(ResumeRetryTracker.maxAttempts)): \(outcome.detail)")
+                }
+            } else if client != nil, let failedTurnId {
                 let attempts = resumeRetries.recordAttempt(
                     threadId: paused.threadId, failedTurnId: failedTurnId
                 )
@@ -798,7 +812,9 @@ final class AppModel: ObservableObject {
 
     /// 授权完成：清理子进程并用 launchctl 重启（由 LaunchAgent 管理）
     private func restartAfterAuthorization() {
-        appendLog("检测到辅助功能已授权，自动重启生效…", "Accessibility granted detected; restarting to apply…")
+        accessibilityAuthorized = true
+        appendLog("检测到辅助功能已授权，尝试重启以刷新权限…",
+                  "Accessibility granted detected; attempting a restart to refresh permission…")
         shutdownConnections()
         let uid = getuid()
         let proc = Process()
@@ -806,11 +822,17 @@ final class AppModel: ObservableObject {
         proc.arguments = ["kickstart", "-k", "gui/\(uid)/com.codexreset.CodexReset"]
         do {
             try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0 { exit(0) }
+            appendLog("LaunchAgent 重启未成功，权限已实时生效，继续运行",
+                      "LaunchAgent kickstart failed; permission is active, continuing without restart")
         } catch {
-            appendLog("自动重启失败，请手动重启：\(error)", "Auto-restart failed; please restart manually: \(error)")
-            return
+            appendLog("自动重启失败，权限已实时生效，继续运行：\(error)",
+                      "Auto-restart failed; permission is active, continuing: \(error)")
         }
-        exit(0)
+        // 没有 LaunchAgent 时 kickstart 会失败；不要留下一个已经停止连接的 App。
+        isShuttingDown = false
+        Task { await connectAndBegin() }
     }
 
     // MARK: - 工具

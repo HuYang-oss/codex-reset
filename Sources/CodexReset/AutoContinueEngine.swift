@@ -25,6 +25,8 @@ struct ResumeOutcome: Equatable {
     let turnId: String?
     let detail: String
     let goal: GoalOutcome
+    /// 是否已在真正提交前把 claim 写入持久化账本（用于崩溃后核对）。
+    var claimed: Bool = false
 
     var didSubmit: Bool { kind == .confirmed || kind == .deliveredTurnFailed }
 }
@@ -74,7 +76,10 @@ final class AutoContinueEngine {
 
     var onLog: ((String, String) -> Void)?
     var onNeedAccessibility: (() -> Void)?
+    /// 与 AppModel 共享的持久化账本；在真正提交前写入 claim。
+    var retryTracker: ResumeRetryTracker?
     private(set) var lastFailureReason: String?
+    private var claimedForCurrentAttempt = false
 
     init(codexHome: String) {
         self.codexHome = codexHome
@@ -88,6 +93,7 @@ final class AutoContinueEngine {
                         command: String,
                         fallbackToGUI: Bool) async -> ResumeOutcome {
         lastFailureReason = nil
+        claimedForCurrentAttempt = false
         guard ThreadID.isValid(threadId) else {
             return finish(.init(kind: .needsHuman, turnId: nil,
                                 detail: "无效的线程 ID", goal: .notNeeded))
@@ -158,6 +164,12 @@ final class AutoContinueEngine {
 
             if resumed {
                 do {
+                    // 提交前持久化 claim：即使进程此刻崩溃，重启后也会先核对再决定是否重发。
+                    if let tracker = retryTracker,
+                       let failedTurnId, !failedTurnId.isEmpty {
+                        tracker.recordAttempt(threadId: threadId, failedTurnId: failedTurnId)
+                        claimedForCurrentAttempt = true
+                    }
                     let result = try await client.requestDecoded("turn/start", params: [
                         "threadId": threadId,
                         "input": [["type": "text", "text": command]]
@@ -265,7 +277,14 @@ final class AutoContinueEngine {
             try await MainActor.run {
                 try GUIContinuation.sendContinue(
                     threadId: threadId, command: command,
-                    expectedTitle: title, desktopApp: desktopApp
+                    expectedTitle: title, desktopApp: desktopApp,
+                    onWillInput: {
+                        if let tracker = retryTracker,
+                           let failedTurnId, !failedTurnId.isEmpty {
+                            tracker.recordAttempt(threadId: threadId, failedTurnId: failedTurnId)
+                            claimedForCurrentAttempt = true
+                        }
+                    }
                 )
             }
             onLog?("已通过 GUI 兜底提交「\(command)」，等待本地回执确认",
@@ -339,6 +358,8 @@ final class AutoContinueEngine {
     }
 
     private func finish(_ outcome: ResumeOutcome) -> ResumeOutcome {
+        var outcome = outcome
+        outcome.claimed = claimedForCurrentAttempt
         if outcome.kind != .confirmed {
             lastFailureReason = outcome.detail
             onLog?("继续未完成：\(outcome.detail)", "Continue not completed: \(outcome.detail)")
