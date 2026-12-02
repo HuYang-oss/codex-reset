@@ -5,7 +5,8 @@ import SQLite3
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// 从本地 sqlite 定位「因用量用光而暂停」的对话
-struct PausedThread {
+struct PausedThread: Identifiable {
+    var id: String { threadId }
     let threadId: String
     let title: String
     let cwd: String
@@ -34,9 +35,34 @@ final class SQLiteReader {
     private var threadHistoryPath: String { codexHome + "/thread_history_1.sqlite" }
     private var stateDbPath: String { codexHome + "/state_5.sqlite" }
 
+    private let schemaLock = NSLock()
+    private var threadNameColumnCache: Bool?
+
+    /// Codex 0.173.0 的 `threads.name` 是桌面端自定义标题（窗口标题）。
+    /// 老库或测试夹具可能没有该列，此时回退到 `title`。
+    private func hasThreadNameColumn() -> Bool {
+        schemaLock.lock()
+        defer { schemaLock.unlock() }
+        if let cached = threadNameColumnCache { return cached }
+        guard let rows = queryRows(path: stateDbPath, sql: "PRAGMA table_info(threads)") else {
+            return false
+        }
+        let hasName = rows.contains { row in
+            row.count > 1 && (row[1] as? String) == "name"
+        }
+        threadNameColumnCache = hasName
+        return hasName
+    }
+
+    /// GUI 兜底拿到的窗口标题就是 `threads.name`；优先用它，避免拿长首条消息去匹配窗口标题。
+    private var effectiveTitleSQL: String {
+        hasThreadNameColumn() ? "COALESCE(NULLIF(name, ''), title)" : "title"
+    }
+
     /// 只将最新轮次因额度耗尽失败的线程视作暂停；忽略其后的成功/其他状态。
     /// thread_turns 中 turn_id 为 ULID，按 turn_id 倒序即按时间倒序。
-    func usageLimitedThreads(limit: Int = 1000) -> [PausedThread] {
+    /// nil 表示数据库暂时不可读；调用方必须保留上一次成功结果，不能当成“没有暂停对话”。
+    func usageLimitedThreadsOrNil(limit: Int = 1000) -> [PausedThread]? {
         guard let rows = queryRows(
             path: threadHistoryPath,
             sql: """
@@ -52,7 +78,7 @@ final class SQLiteReader {
             LIMIT ?
             """,
             args: [limit]
-        ) else { return [] }
+        ) else { return nil }
 
         var result: [PausedThread] = []
         for row in rows {
@@ -71,6 +97,11 @@ final class SQLiteReader {
                                        recoveryHint: hint, failedAt: failedAt, failedTurnId: failedTurnId))
         }
         return result
+    }
+
+    /// 兼容旧调用：无法区分“读取失败”和“没有暂停对话”。安全路径请使用 OrNil 版本。
+    func usageLimitedThreads(limit: Int = 1000) -> [PausedThread] {
+        usageLimitedThreadsOrNil(limit: limit) ?? []
     }
 
     /// Find selected conversations whose latest turn is still executing.
@@ -111,18 +142,35 @@ final class SQLiteReader {
 
     // MARK: - 发送回执 / 状态核对
 
-    func latestTurn(threadId: String) -> TurnSnapshot? {
-        guard let row = queryRow(path: threadHistoryPath, sql: """
+    /// 区分「没有 turn」「数据库暂时不可读」和「找到 turn」。
+    enum TurnLookup {
+        case found(TurnSnapshot)
+        case none
+        case unavailable
+    }
+
+    func latestTurnLookup(threadId: String) -> TurnLookup {
+        guard let rows = queryRows(path: threadHistoryPath, sql: """
             SELECT turn_id, status, error_json
             FROM thread_turns
             WHERE thread_id = ?
             ORDER BY turn_id DESC
             LIMIT 1
-            """, args: [threadId]),
-            let turnId = row[0] as? String,
-            let status = row[1] as? String else { return nil }
-        return TurnSnapshot(threadId: threadId, turnId: turnId, status: status,
-                            errorJson: row[2] as? String)
+            """, args: [threadId]) else { return .unavailable }
+        guard let row = rows.first else { return .none }
+        guard let turnId = row[0] as? String,
+              let status = row[1] as? String else { return .unavailable }
+        return .found(TurnSnapshot(threadId: threadId, turnId: turnId, status: status,
+                                   errorJson: row[2] as? String))
+    }
+
+    /// 旧接口：nil 同时表示“没有 turn”和“数据库不可读”。
+    /// 发送前的安全判断必须使用 `latestTurnLookup`。
+    func latestTurn(threadId: String) -> TurnSnapshot? {
+        if case .found(let snapshot) = latestTurnLookup(threadId: threadId) {
+            return snapshot
+        }
+        return nil
     }
 
     /// nil 表示数据库暂时不可读；调用方不得把 nil 当成「已恢复」。
@@ -189,15 +237,16 @@ final class SQLiteReader {
                  args: [threadId])?[0] as? String
     }
 
-    /// 列出所有对话（含未暂停的），按项目分组用；过滤归档与子代理线程，最新在前
-    func allThreads(limit: Int = 1000) -> [PausedThread] {
+    /// 列出所有对话（含未暂停的），按项目分组用；过滤归档与子代理线程，最新在前。
+    /// nil 表示数据库暂时不可读；调用方应保留上一次成功结果。
+    func allThreadsOrNil(limit: Int = 1000) -> [PausedThread]? {
         guard let rows = queryRows(path: stateDbPath, sql: """
-            SELECT id, title, cwd, updated_at
+            SELECT id, \(effectiveTitleSQL), cwd, updated_at
             FROM threads
             WHERE archived = 0 AND source NOT LIKE '{"subagent"%'
             ORDER BY updated_at_ms DESC
             LIMIT ?
-        """, args: [limit]) else { return [] }
+        """, args: [limit]) else { return nil }
 
         var result: [PausedThread] = []
         for row in rows {
@@ -211,6 +260,10 @@ final class SQLiteReader {
                                        recoveryHint: nil, failedAt: updatedAt, failedTurnId: nil))
         }
         return result
+    }
+
+    func allThreads(limit: Int = 1000) -> [PausedThread] {
+        allThreadsOrNil(limit: limit) ?? []
     }
 
     /// 判断是否为子代理线程（state 库 source 以 {"subagent" 开头）
@@ -280,7 +333,7 @@ final class SQLiteReader {
 
     private func threadTitle(threadId: String) -> String? {
         queryRow(path: stateDbPath,
-                 sql: "SELECT title FROM threads WHERE id = ?",
+                 sql: "SELECT \(effectiveTitleSQL) FROM threads WHERE id = ?",
                  args: [threadId])?[0] as? String
     }
 

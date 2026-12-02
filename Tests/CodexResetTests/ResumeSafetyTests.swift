@@ -94,6 +94,67 @@ struct ResumeSafetyTests {
         #expect(reader.activeThreadIds(for: []).isEmpty)
     }
 
+    @Test("Reader distinguishes unreadable databases from genuinely empty lists")
+    func readerDistinguishesUnavailableFromEmpty() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        // Missing databases: unavailable, not "empty".
+        let missing = SQLiteReader(codexHome: home.path)
+        #expect(missing.usageLimitedThreadsOrNil() == nil)
+        #expect(missing.allThreadsOrNil() == nil)
+        if case .unavailable = missing.latestTurnLookup(threadId: "t") {
+            // expected
+        } else {
+            Issue.record("missing history database must be unavailable")
+        }
+
+        // Existing but empty tables: genuinely empty.
+        try executeSQL(at: home.appendingPathComponent("thread_history_1.sqlite"), """
+            CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, error_json TEXT, started_at INTEGER);
+            """)
+        try executeSQL(at: home.appendingPathComponent("state_5.sqlite"), """
+            CREATE TABLE threads (id TEXT, title TEXT, cwd TEXT, source TEXT, archived INTEGER, updated_at INTEGER, updated_at_ms INTEGER);
+            """)
+        let empty = SQLiteReader(codexHome: home.path)
+        #expect(empty.usageLimitedThreadsOrNil()?.isEmpty == true)
+        #expect(empty.allThreadsOrNil()?.isEmpty == true)
+        if case .none = empty.latestTurnLookup(threadId: "t") {
+            // expected
+        } else {
+            Issue.record("empty history database must report .none")
+        }
+    }
+
+    @Test("Custom desktop thread name is preferred for GUI title matching")
+    func customThreadNamePreferredForGUITitle() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let customName = "1202 | AI工具维护 | Codex 桌面端双 Agent 工作台"
+        try executeSQL(at: home.appendingPathComponent("thread_history_1.sqlite"), """
+            CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, error_json TEXT, started_at INTEGER);
+            INSERT INTO thread_turns VALUES ('thread-1', '001', 'failed',
+                '{"codexErrorInfo":"usageLimitExceeded","message":"usage limit"}', 1);
+            """)
+        try executeSQL(at: home.appendingPathComponent("state_5.sqlite"), """
+            CREATE TABLE threads (id TEXT, title TEXT, name TEXT, cwd TEXT, source TEXT,
+                                  archived INTEGER, updated_at INTEGER, updated_at_ms INTEGER);
+            INSERT INTO threads VALUES ('thread-1',
+                '继续执行已经批准的「Codex 桌面端双 Agent 工作台」增量改造。这是一条很长的首条消息',
+                '\(customName)', '/tmp', 'user', 0, 1, 1);
+            """)
+
+        let reader = SQLiteReader(codexHome: home.path)
+        let paused = try #require(reader.usageLimitedThreadsOrNil()?.first)
+        #expect(paused.title == customName)
+        let all = try #require(reader.allThreadsOrNil()?.first)
+        #expect(all.title == customName)
+        #expect(ChatTitleIdentity.matches(windowTitle: all.title, expected: paused.title))
+    }
+
     @Test("SQLite reader works when the database files are read-only")
     func sqliteReaderUsesReadOnlyAccess() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -146,6 +146,29 @@ struct CoreSafetyTests {
         #expect(relaunched.trackedFailures.isEmpty)
     }
 
+    @Test("Deleting a thread clears its handled-failure and retry ledgers")
+    func threadLedgerCleanup() throws {
+        let suite = "CodexResetDeleteLedger.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let handled = HandledFailures(defaults: defaults, maxEntries: 10)
+        handled.record(threadId: "t", failedTurnId: "f1")
+        handled.record(threadId: "t", failedTurnId: "f2")
+        handled.record(threadId: "other", failedTurnId: "f3")
+        handled.remove(threadId: "t")
+        #expect(!handled.contains(threadId: "t", failedTurnId: "f1"))
+        #expect(!handled.contains(threadId: "t", failedTurnId: "f2"))
+        #expect(handled.contains(threadId: "other", failedTurnId: "f3"))
+
+        let tracker = ResumeRetryTracker(defaults: defaults, capacity: 10)
+        tracker.recordAttempt(threadId: "t", failedTurnId: "f1")
+        tracker.recordAttempt(threadId: "other", failedTurnId: "f3")
+        tracker.clear(threadId: "t")
+        #expect(!tracker.trackedFailures.contains { $0.threadId == "t" })
+        #expect(tracker.trackedFailures.contains { $0.threadId == "other" })
+    }
+
     @Test("Delivery receipt detects a new user message in history")
     func historyReceipt() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

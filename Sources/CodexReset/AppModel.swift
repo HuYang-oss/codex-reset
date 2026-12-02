@@ -27,6 +27,15 @@ final class AppModel: ObservableObject {
             updateIdleSleepPrevention()
         }
     }
+    /// 仅在 CodexReset 界面中隐藏的对话；不删除 Codex 本地记录，可随时恢复。
+    @Published var ignoredThreadIds: Set<String> = [] {
+        didSet { UserDefaults.standard.set(Array(ignoredThreadIds), forKey: "ignoredThreadIds") }
+    }
+    /// 等待二次确认的删除目标。
+    @Published var pendingDeletion: PausedThread?
+    /// 删除失败/被拒绝时展示给用户的说明。
+    @Published var deletionError: String?
+    @Published private(set) var isDeleting = false
     @Published var logLines: [LogEntry] = []
     @Published var logArchiveError: String?
     @Published var autoContinue: Bool {
@@ -98,7 +107,11 @@ final class AppModel: ObservableObject {
     private var firstAvailableReadAt: Date?
     private var lastQuotaReadAt: Date?
     private var reportedQuotaUnknown = false
+    private var reportedQuotaReadTimeout = false
     private var lastLedgerErrorKey: String?
+    /// 本地 SQLite 短暂 BUSY/LOCKED 时保留上一次成功列表，不能把“读不到”当成“没有暂停对话”。
+    private var pausedReadFailed = false
+    private var allReadFailed = false
 
     private lazy var screenLockMonitor = ScreenLockMonitor { [weak self] in
         Task { @MainActor in self?.handleScreenLockChange() }
@@ -111,6 +124,7 @@ final class AppModel: ObservableObject {
         self.goalReader = GoalReader(codexHome: codexHome)
         self.engine = AutoContinueEngine(codexHome: codexHome)
         self.selectedThreadIds = Set(UserDefaults.standard.stringArray(forKey: "selectedThreadIds") ?? [])
+        self.ignoredThreadIds = Set(UserDefaults.standard.stringArray(forKey: "ignoredThreadIds") ?? [])
         self.autoContinue = UserDefaults.standard.object(forKey: "autoContinue") as? Bool ?? true
         self.keepAwakeForSelectedTasks = UserDefaults.standard.bool(forKey: "keepAwakeForSelectedTasks")
         self.continueCommand = UserDefaults.standard.string(forKey: "continueCommand") ?? L("继续", "Continue")
@@ -390,6 +404,7 @@ final class AppModel: ObservableObject {
             let rl = try await client.requestDecoded("account/rateLimits/read", as: AccountRateLimits.self)
             rateLimits = rl
             lastError = nil
+            reportedQuotaReadTimeout = false
             if reconnectAttempt > 0 || hasLoggedConnectionFailure {
                 resetReconnectState()
             }
@@ -413,7 +428,17 @@ final class AppModel: ObservableObject {
             consecutiveAvailableReads = 0
             firstAvailableReadAt = nil
             if isTransportFailure(error) {
-                handleConnectionFailure(error)
+                if client.isConnected {
+                    // 请求超时但连接仍在：app-server 可能正在执行长 turn。
+                    // 不要因为一次监控读取超时就杀掉它，否则会中断正在写入的原对话。
+                    if !reportedQuotaReadTimeout {
+                        reportedQuotaReadTimeout = true
+                        appendLog("读取用量超时，但 app-server 连接仍在；保留连接（可能正在执行 turn）",
+                                  "Usage read timed out while the app-server is still connected; keeping it (a turn may be running)")
+                    }
+                } else {
+                    handleConnectionFailure(error)
+                }
             }
         }
     }
@@ -498,9 +523,20 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 刷新暂停对话列表（不自动勾选；勾选完全由用户控制）
+    /// 刷新暂停对话列表（不自动勾选；勾选完全由用户控制）。
+    /// 数据库短暂不可读时保留上一次成功结果，避免额度恢复瞬间误判为“没有暂停对话”。
     func refreshPausedThreads() {
-        pausedThreads = reader.usageLimitedThreads()
+        if let paused = reader.usageLimitedThreadsOrNil() {
+            pausedThreads = paused.filter { !ignoredThreadIds.contains($0.threadId) }
+            if pausedReadFailed {
+                pausedReadFailed = false
+                appendLog("暂停对话列表已恢复可读", "Paused-chat list is readable again")
+            }
+        } else if !pausedReadFailed {
+            pausedReadFailed = true
+            appendLog("暂停对话列表暂时不可读，保留上次结果并在下轮重试",
+                      "Paused-chat list temporarily unreadable; keeping the last result and retrying")
+        }
         updateIdleSleepPrevention()
     }
 
@@ -532,9 +568,20 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// 刷新「全部对话」列表（面板每次打开时调用）
+    /// 刷新「全部对话」列表（面板每次打开时调用）。
+    /// 数据库短暂不可读时保留上一次成功结果。
     func refreshAllThreads() {
-        allThreads = reader.allThreads()
+        if let all = reader.allThreadsOrNil() {
+            allThreads = all.filter { !ignoredThreadIds.contains($0.threadId) }
+            if allReadFailed {
+                allReadFailed = false
+                appendLog("全部对话列表已恢复可读", "All-chat list is readable again")
+            }
+        } else if !allReadFailed {
+            allReadFailed = true
+            appendLog("全部对话列表暂时不可读，保留上次结果",
+                      "All-chat list temporarily unreadable; keeping the last result")
+        }
         do {
             let goals = try goalReader.all()
             goalStatuses = goals.mapValues { $0.status }
@@ -543,6 +590,144 @@ final class AppModel: ObservableObject {
             goalStatuses = [:]
             goalReadError = "\(error)"
         }
+    }
+
+    // MARK: - 忽略 / 删除对话
+
+    private static func isActiveStatus(_ status: String) -> Bool {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "inprogress", "in_progress", "running", "queued", "pending":
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 仅在本 App 中隐藏，可恢复；不删除 Codex 的会话或 rollout。
+    func ignoreThread(_ thread: PausedThread) {
+        guard !isDeleting else { return }
+        guard !selectedThreadIds.contains(thread.threadId) else {
+            appendLog("「\(thread.title)」已勾选自动恢复，请先取消勾选再忽略",
+                      "\(thread.title) is selected for auto-resume; clear the selection before ignoring")
+            return
+        }
+        switch reader.latestTurnLookup(threadId: thread.threadId) {
+        case .found(let latest) where Self.isActiveStatus(latest.status):
+            appendLog("「\(thread.title)」仍有正在执行的轮次，暂不能忽略",
+                      "\(thread.title) still has a running turn; cannot ignore")
+            return
+        case .unavailable:
+            appendLog("无法读取「\(thread.title)」的状态，暂不能忽略",
+                      "Cannot read the state of \(thread.title); cannot ignore")
+            return
+        case .found, .none:
+            break
+        }
+        ignoredThreadIds.insert(thread.threadId)
+        pausedThreads.removeAll { $0.threadId == thread.threadId }
+        allThreads.removeAll { $0.threadId == thread.threadId }
+        appendLog("已忽略「\(thread.title)」（仅本 App 隐藏，未删除 Codex 记录）",
+                  "Ignored \(thread.title) (hidden in this app only; Codex data was not deleted)")
+    }
+
+    /// 恢复全部被忽略的对话。
+    func restoreIgnoredThreads() {
+        let count = ignoredThreadIds.count
+        guard count > 0 else { return }
+        ignoredThreadIds.removeAll()
+        refreshPausedThreads()
+        refreshAllThreads()
+        appendLog("已恢复 \(count) 个被忽略的对话",
+                  "Restored \(count) ignored chats")
+    }
+
+    /// 只发起删除确认，不直接删除。
+    func requestDelete(_ thread: PausedThread) {
+        guard !isDeleting else { return }
+        guard !isWorking, !isAutomating else {
+            deletionError = L("当前有恢复任务在进行，暂不能删除对话。",
+                              "A recovery is running; cannot delete a chat now.")
+            return
+        }
+        guard !selectedThreadIds.contains(thread.threadId) else {
+            deletionError = L("该对话已勾选自动恢复，请先取消勾选后再删除。",
+                              "This chat is selected for auto-resume; clear the selection before deleting.")
+            return
+        }
+        switch reader.latestTurnLookup(threadId: thread.threadId) {
+        case .found(let latest) where Self.isActiveStatus(latest.status):
+            deletionError = L("该对话仍在执行，暂不能删除。",
+                              "This chat is still running; cannot delete it.")
+        case .unavailable:
+            deletionError = L("无法读取该对话的状态，已取消删除。",
+                              "Cannot read the chat state; deletion cancelled.")
+        case .found, .none:
+            pendingDeletion = thread
+        }
+    }
+
+    func cancelDelete() {
+        pendingDeletion = nil
+    }
+
+    /// 二次确认后，通过官方 `thread/delete` 删除线程及其已持久化的派生记录。
+    /// 不直接改 SQLite 文件；若桌面端/其他 Codex 进程持有写锁，app-server 会拒绝。
+    func confirmDelete(_ thread: PausedThread) async {
+        pendingDeletion = nil
+        guard !selectedThreadIds.contains(thread.threadId) else {
+            deletionError = L("该对话已勾选自动恢复，请先取消勾选后再删除。",
+                              "This chat is selected for auto-resume; clear the selection before deleting.")
+            return
+        }
+        guard !isWorking, !isAutomating else {
+            deletionError = L("当前有恢复任务在进行，暂不能删除对话。",
+                              "A recovery is running; cannot delete a chat now.")
+            return
+        }
+        guard let client else {
+            deletionError = L("app-server 未连接，未删除。", "app-server is not connected; nothing was deleted.")
+            return
+        }
+
+        isDeleting = true
+        defer { isDeleting = false }
+
+        // 先确保本 App 的 app-server 不持有该线程；若桌面端持有写锁，delete 会被拒绝。
+        _ = await engine.releaseThread(
+            client: client, threadId: thread.threadId, reason: "delete"
+        )
+        do {
+            _ = try await client.request(
+                "thread/delete",
+                params: ["threadId": thread.threadId],
+                timeout: 30
+            )
+        } catch {
+            let message = "\(error)"
+            let lower = message.lowercased()
+            if lower.contains("active writer") || lower.contains("write lock") ||
+                lower.contains("locked by") {
+                deletionError = L("该对话正在桌面端或其他 Codex 进程中使用；请先关闭该对话再删除。",
+                                  "This chat is in use by the desktop app or another Codex process; close it before deleting.")
+            } else {
+                deletionError = L("删除失败：\(message)", "Delete failed: \(message)")
+            }
+            appendLog("删除「\(thread.title)」失败：\(message)",
+                      "Failed to delete \(thread.title): \(message)")
+            return
+        }
+
+        ignoredThreadIds.remove(thread.threadId)
+        selectedThreadIds.remove(thread.threadId)
+        handledFailures.remove(threadId: thread.threadId)
+        resumeRetries.clear(threadId: thread.threadId)
+        pausedThreads.removeAll { $0.threadId == thread.threadId }
+        allThreads.removeAll { $0.threadId == thread.threadId }
+        goalStatuses.removeValue(forKey: thread.threadId)
+        appendLog("已删除「\(thread.title)」（Codex 本地对话记录已删除）",
+                  "Deleted \(thread.title) (local Codex records removed)")
+        refreshPausedThreads()
+        refreshAllThreads()
     }
 
     /// Automatic recovery must never target merely selected, already-completed conversations.

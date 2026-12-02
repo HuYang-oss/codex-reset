@@ -126,10 +126,16 @@ final class AutoContinueEngine {
             }
         }
 
-        // 2) 对话正在执行时不碰它。
-        if let latest = reader.latestTurn(threadId: threadId), Self.isActive(latest.status) {
+        // 2) 对话正在执行、或状态不可读时不碰它。
+        switch reader.latestTurnLookup(threadId: threadId) {
+        case .found(let latest) where Self.isActive(latest.status):
             return finish(.init(kind: .deferredBusy, turnId: nil,
                                 detail: "对话仍有正在执行的轮次", goal: .notNeeded))
+        case .unavailable:
+            return finish(.init(kind: .deferredBusy, turnId: nil,
+                                detail: "无法读取对话状态，暂不发送", goal: .notNeeded))
+        case .found, .none:
+            break
         }
 
         var goalOutcome: GoalOutcome = .notNeeded
@@ -140,11 +146,24 @@ final class AutoContinueEngine {
             if needsGoalActivation {
                 do {
                     let activated = try await client.activateGoal(threadId: threadId)
-                    goalOutcome = activated.status.lowercased() == "active"
-                        ? .activated
-                        : .failed("Goal 激活后状态为 \(activated.status)")
+                    guard activated.status.lowercased() == "active" else {
+                        goalOutcome = .failed("Goal 激活后状态为 \(activated.status)")
+                        return finish(.init(
+                            kind: .needsHuman, turnId: nil,
+                            detail: "Goal 激活后状态为 \(activated.status)，未发送继续指令",
+                            goal: goalOutcome
+                        ))
+                    }
+                    goalOutcome = .activated
                 } catch {
                     goalOutcome = .failed("Goal 激活失败: \(error)")
+                    // Goal 仍是 usage_limited 时发送普通消息，可能只产生一次
+                    // 不计入 Goal 的失败 turn，造成误发；与 GUI 兜底保持一致，直接停止。
+                    return finish(.init(
+                        kind: .needsHuman, turnId: nil,
+                        detail: "Goal 激活失败，未发送继续指令: \(error)",
+                        goal: goalOutcome
+                    ))
                 }
             }
 
@@ -185,11 +204,16 @@ final class AutoContinueEngine {
                             client: client, threadId: threadId,
                             needed: needsGoalActivation, current: goalOutcome
                         )
+                        let released = await releaseThread(
+                            client: client, threadId: threadId,
+                            reason: "turn \(result.turn.id) \(status)"
+                        )
                         return finish(.init(
                             kind: .deliveredTurnFailed,
                             turnId: result.turn.id,
                             detail: "消息已提交，但 turn \(result.turn.id) 状态为 \(status)" +
-                                (errorText.map { ": \($0)" } ?? ""),
+                                (errorText.map { ": \($0)" } ?? "") +
+                                "；\(released.detail)",
                             goal: finalGoal
                         ))
                     }
@@ -205,22 +229,31 @@ final class AutoContinueEngine {
                         goal: finalGoal
                     ))
                 } catch {
+                    // resume 已成功，无论 turn/start 是否提交都要 unsubscribe。
+                    // 若 turn 仍在运行，app-server 会等它空闲后再卸载，不会中断。
+                    let released = await releaseThread(
+                        client: client, threadId: threadId,
+                        reason: "turn/start 失败"
+                    )
                     switch classify(error) {
                     case .activeWriter:
-                        appServerBlock = (.notSent, "app-server 报告目标对话写入锁被占用")
+                        appServerBlock = (.notSent, "app-server 报告目标对话写入锁被占用；\(released.detail)")
                     case .quota:
                         return finish(.init(kind: .notSent, turnId: nil,
-                                            detail: "app-server 仍报告额度不足", goal: goalOutcome))
+                                            detail: "app-server 仍报告额度不足；\(released.detail)",
+                                            goal: goalOutcome))
                     case .auth:
                         return finish(.init(kind: .needsHuman, turnId: nil,
-                                            detail: "Codex 登录/权限异常: \(error)", goal: goalOutcome))
+                                            detail: "Codex 登录/权限异常: \(error)；\(released.detail)",
+                                            goal: goalOutcome))
                     case .transport:
                         return finish(.init(kind: .uncertain, turnId: nil,
-                                            detail: "turn/start 结果未知（连接超时/断开），不会自动重发: \(error)",
+                                            detail: "turn/start 结果未知（连接超时/断开），不会自动重发；\(released.detail): \(error)",
                                             goal: goalOutcome))
                     case .rpc, .unknown:
                         return finish(.init(kind: .needsHuman, turnId: nil,
-                                            detail: "turn/start 被拒绝: \(error)", goal: goalOutcome))
+                                            detail: "turn/start 被拒绝: \(error)；\(released.detail)",
+                                            goal: goalOutcome))
                     }
                 }
             }
@@ -264,9 +297,15 @@ final class AutoContinueEngine {
             return finish(.init(kind: .needsHuman, turnId: nil,
                                 detail: "目标对话标题缺失或重名，拒绝 GUI 输入", goal: goalOutcome))
         }
-        if let latest = reader.latestTurn(threadId: threadId), Self.isActive(latest.status) {
+        switch reader.latestTurnLookup(threadId: threadId) {
+        case .found(let latest) where Self.isActive(latest.status):
             return finish(.init(kind: .deferredBusy, turnId: nil,
                                 detail: "GUI 兜底前发现对话开始执行", goal: goalOutcome))
+        case .unavailable:
+            return finish(.init(kind: .deferredBusy, turnId: nil,
+                                detail: "GUI 兜底前无法读取对话状态", goal: goalOutcome))
+        case .found, .none:
+            break
         }
 
         let receipt = DeliveryReceipt(codexHome: codexHome)
@@ -416,31 +455,153 @@ final class AutoContinueEngine {
         }
     }
 
-    /// 后台监控 turn 完成，结束后释放线程写锁，避免桌面端无法打开对话。
+    /// 后台监控 turn 完成，结束后主动 unsubscribe。
+    /// 本 App 的 app-server 以 `thread_unload_delay_secs=0` 启动，因此线程在空闲后
+    /// 会立即卸载并释放 `thread-writer-locks`，桌面端随后可以继续打开原对话。
     private func monitorTurnCompletion(client: AppServerClient, threadId: String, turnId: String) {
         Task { [weak self] in
-            await Self.waitTurnCompletion(client: client, threadId: threadId, turnId: turnId)
-            _ = try? await client.request("thread/unsubscribe", params: ["threadId": threadId])
-            self?.onLog?("线程 \(threadId) 的 turn 已结束，已释放线程",
-                         "Turn ended for thread \(threadId); thread released")
+            guard let self else { return }
+            let outcome = await self.waitTurnCompletion(
+                client: client, threadId: threadId, turnId: turnId
+            )
+            let statusText: String
+            switch outcome {
+            case .terminal(let status): statusText = status
+            case .unconfirmed(let reason): statusText = "未确认（\(reason)）"
+            case .timeout: statusText = "6 小时仍未确认"
+            }
+            let released = await self.releaseThread(
+                client: client, threadId: threadId,
+                reason: "turn \(turnId) \(statusText)"
+            )
+            self.onLog?(
+                "线程 \(threadId) 的 turn \(turnId) 已结束（\(statusText)）；\(released.detail)",
+                "Turn \(turnId) on thread \(threadId) ended (\(statusText)); \(released.detail)"
+            )
         }
     }
 
-    private static func waitTurnCompletion(client: AppServerClient, threadId: String, turnId: String) async {
-        let deadline = Date().addingTimeInterval(6 * 3600)
+    private enum TurnWaitOutcome {
+        case terminal(String)
+        case unconfirmed(String)
+        case timeout
+    }
+
+    /// 以 RPC 的 `thread/turns/list` 为主、只读本地 `thread_turns` 为兜底，
+    /// 判断线程是否真正空闲。Goal 会在 turn 完成后的 `on_thread_idle` 中自动
+    /// 启动下一轮；因此不能在本 turn 一结束就 unsubscribe，而是要求“最新 turn
+    /// 连续空闲 settleSeconds 秒”后才释放，给 Goal 续跑留出启动窗口。
+    private func waitTurnCompletion(client: AppServerClient,
+                                    threadId: String,
+                                    turnId: String) async -> TurnWaitOutcome {
+        let started = Date()
+        let deadline = started.addingTimeInterval(6 * 3600)
+        let settleSeconds: TimeInterval = 8
+        var idleSince: Date?
+        var notFoundSince: Date?
         while Date() < deadline {
-            do {
-                let dict = try await client.request("thread/turns/list", params: ["threadId": threadId])
-                if let data = dict["data"] as? [[String: Any]],
-                   let turn = data.first(where: { ($0["id"] as? String) == turnId }),
-                   let status = turn["status"] as? String,
-                   status != "inProgress", status != "queued", status != "pending" {
-                    return
-                }
-            } catch {
-                return
+            if !client.isConnected {
+                return .unconfirmed("写通道已断开，app-server 进程已退出")
             }
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
+
+            var latest: (id: String, status: String)?
+            if let dict = try? await client.request(
+                "thread/turns/list",
+                params: ["threadId": threadId, "limit": 5, "sortDirection": "desc"],
+                timeout: 15
+            ), let data = dict["data"] as? [[String: Any]],
+               let first = data.first,
+               let id = first["id"] as? String,
+               let status = first["status"] as? String {
+                latest = (id, status)
+            }
+            if latest == nil, let snapshot = reader.latestTurn(threadId: threadId) {
+                latest = (snapshot.turnId, snapshot.status)
+            }
+
+            if let latest {
+                notFoundSince = nil
+                if Self.isActive(latest.status) {
+                    // 目标 turn 或 Goal 启动的后续 turn 仍在运行。
+                    idleSince = nil
+                } else if let since = idleSince {
+                    if Date().timeIntervalSince(since) >= settleSeconds {
+                        let note = latest.id == turnId
+                            ? "\(latest.status)，线程空闲 \(Int(settleSeconds)) 秒"
+                            : "\(latest.status)，线程在 \(latest.id) 后空闲 \(Int(settleSeconds)) 秒"
+                        return .terminal(note)
+                    }
+                } else {
+                    idleSince = Date()
+                }
+            } else if let since = notFoundSince {
+                if Date().timeIntervalSince(since) >= 300 {
+                    return .unconfirmed("turn 未出现在列表或本地历史中")
+                }
+            } else {
+                notFoundSince = Date()
+            }
+
+            // 前 5 分钟用 2 秒间隔，尽快在短 turn 结束后释放锁；
+            // 长时间运行的 turn 退避到 10 秒，避免无谓轮询。
+            let interval: UInt64 = Date().timeIntervalSince(started) < 300
+                ? 2_000_000_000 : 10_000_000_000
+            try? await Task.sleep(nanoseconds: interval)
         }
+        return .timeout
+    }
+
+    struct ThreadRelease {
+        let detail: String
+        let verified: Bool
+    }
+
+    /// resume 成功后必须调用。unsubscribe 只会解除订阅，真正的卸载由 app-server
+    /// 在空闲时完成；这里等待 loaded/list 确认，避免日志虚报“已释放”。
+    func releaseThread(client: AppServerClient,
+                       threadId: String,
+                       reason: String,
+                       unloadTimeout: TimeInterval = 5) async -> ThreadRelease {
+        guard client.isConnected else {
+            let detail = "写通道已断开，app-server 进程退出后由内核释放写锁"
+            onLog?("线程 \(threadId) 释放：\(detail)（\(reason)）",
+                   "Thread \(threadId) release: \(detail) (\(reason))")
+            return ThreadRelease(detail: detail, verified: false)
+        }
+        do {
+            let result = try await client.request(
+                "thread/unsubscribe", params: ["threadId": threadId], timeout: 10
+            )
+            let status = result["status"] as? String ?? "未知"
+            let unloaded = await Self.waitForThreadUnload(
+                client: client, threadId: threadId, timeout: unloadTimeout
+            )
+            let detail = unloaded
+                ? "app-server 已卸载线程并释放写锁（unsubscribe=\(status)）"
+                : "unsubscribe=\(status)，但线程卸载尚未确认（可能有其他 turn 正在执行）"
+            onLog?("线程 \(threadId) 释放：\(detail)（\(reason)）",
+                   "Thread \(threadId) release: \(detail) (\(reason))")
+            return ThreadRelease(detail: detail, verified: unloaded)
+        } catch {
+            let detail = "unsubscribe 失败，写锁可能仍由本 App 的 app-server 持有: \(error)"
+            onLog?("线程 \(threadId) 释放失败：\(detail)（\(reason)）",
+                   "Thread \(threadId) release failed: \(detail) (\(reason))")
+            return ThreadRelease(detail: detail, verified: false)
+        }
+    }
+
+    private static func waitForThreadUnload(client: AppServerClient,
+                                            threadId: String,
+                                            timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let result = try? await client.request(
+                "thread/loaded/list", params: [:], timeout: 5
+            ), let data = result["data"] as? [String] {
+                if !data.contains(threadId) { return true }
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        return false
     }
 }

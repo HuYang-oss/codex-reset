@@ -65,22 +65,28 @@ final class StdioTransport: AppServerTransport {
         self.codexHome = codexHome
     }
 
+    /// 本 App 独占 app-server 的进程参数（只影响该子进程，不写 config.toml）。
+    /// - `cli_auth_credentials_store=file`：launchd 下访问登录 Keychain 可能失败；
+    ///   仅在 `auth.json` 存在时使用。
+    /// - `thread_unload_delay_secs=0`：`thread/unsubscribe` 后尽快卸载线程并释放
+    ///   `thread-writer-locks`。默认 60 秒会让桌面端在恢复后一分钟内仍看到
+    ///   「对话已在另一个应用中打开」。
+    static func appServerArguments(codexHome: String) -> [String] {
+        var arguments: [String] = []
+        if FileManager.default.fileExists(atPath: codexHome + "/auth.json") {
+            arguments += ["-c", "cli_auth_credentials_store=\"file\""]
+        }
+        arguments += ["-c", "thread_unload_delay_secs=0", "app-server"]
+        return arguments
+    }
+
     func start() throws {
         guard FileManager.default.isExecutableFile(atPath: binaryPath) else {
             throw TransportError.spawnFailed("可执行文件不存在: \(binaryPath)")
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binaryPath)
-        // launchd 启动的 App 访问登录 Keychain 可能失败；本机存在 auth.json 时
-        // 让 Codex 使用文件凭据（仅进程参数，不修改 ~/.codex/config.toml）。
-        if FileManager.default.fileExists(atPath: codexHome + "/auth.json") {
-            proc.arguments = [
-                "-c", "cli_auth_credentials_store=\"file\"",
-                "app-server"
-            ]
-        } else {
-            proc.arguments = ["app-server"]
-        }
+        proc.arguments = Self.appServerArguments(codexHome: codexHome)
 
         var env = ProcessInfo.processInfo.environment
         env["CODEX_HOME"] = codexHome

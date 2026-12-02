@@ -51,6 +51,10 @@ final class AppServerClient {
         }
     }
 
+    /// 传输层是否仍可写。线程锁归 app-server 进程所有；连接断开即意味着
+    /// 该进程已退出或即将退出，锁会由内核释放。
+    var isConnected: Bool { transport.isOpen }
+
     /// 启动传输（stdio：拉起并持有子进程）
     func connect() throws {
         try transport.start()
@@ -64,7 +68,7 @@ final class AppServerClient {
     /// 协议握手：initialize 请求 + initialized 通知
     func initialize() async throws {
         _ = try await request("initialize", params: [
-            "clientInfo": ["name": "CodexReset", "version": "1.0.1"],
+            "clientInfo": ["name": "CodexReset", "version": "1.0.4"],
             "capabilities": ["experimentalApi": true]
         ])
         try notify("initialized", params: [:])

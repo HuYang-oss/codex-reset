@@ -61,6 +61,17 @@ struct ContentView: View {
         .frame(width: 380, height: 720, alignment: .top)
         .background(palette.background)
         .onAppear { model.refreshAllThreads() }
+        .alert(
+            L("删除失败", "Delete failed"),
+            isPresented: Binding(
+                get: { model.deletionError != nil },
+                set: { if !$0 { model.deletionError = nil } }
+            )
+        ) {
+            Button(L("好", "OK"), role: .cancel) { model.deletionError = nil }
+        } message: {
+            Text(model.deletionError ?? "")
+        }
     }
 
     @ViewBuilder
@@ -83,6 +94,24 @@ struct ContentView: View {
             // 自动继续卡片始终置底
             Spacer(minLength: 8)
             controlsSection
+        }
+        .alert(
+            L("删除对话？", "Delete chat?"),
+            isPresented: Binding(
+                get: { model.pendingDeletion != nil },
+                set: { if !$0 { model.cancelDelete() } }
+            ),
+            presenting: model.pendingDeletion
+        ) { thread in
+            Button(L("取消", "Cancel"), role: .cancel) {
+                model.cancelDelete()
+            }
+            Button(L("删除", "Delete"), role: .destructive) {
+                Task { await model.confirmDelete(thread) }
+            }
+        } message: { thread in
+            Text(L("将永久删除「\(thread.title)」及其本地对话记录（含派生子对话），无法恢复。请确认这不是仍要使用的对话。",
+                   "This permanently deletes \"\(thread.title)\" and its local records (including spawned child chats). This cannot be undone. Confirm this chat is no longer needed."))
         }
     }
 
@@ -348,6 +377,17 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
+                if !model.ignoredThreadIds.isEmpty {
+                    Button(L("恢复已忽略（\(model.ignoredThreadIds.count)）",
+                             "Restore ignored (\(model.ignoredThreadIds.count))")) {
+                        model.restoreIgnoredThreads()
+                    }
+                    .font(.caption)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help(L("恢复所有被忽略的对话（不会删除 Codex 记录）",
+                            "Restore all ignored chats (Codex data is untouched)"))
+                }
                 if !filteredPaused.isEmpty {
                     let pausedIds = Set(filteredPaused.map { $0.threadId })
                     Button(pausedIds.isSubset(of: model.selectedThreadIds)
@@ -470,41 +510,77 @@ struct ContentView: View {
     }
 
     private func threadRow(_ paused: PausedThread, showRecovery: Bool) -> some View {
-        Toggle(isOn: Binding(
-            get: { model.selectedThreadIds.contains(paused.threadId) },
-            set: { on in
-                if on {
-                    model.selectedThreadIds.insert(paused.threadId)
-                } else {
-                    model.selectedThreadIds.remove(paused.threadId)
+        HStack(spacing: 4) {
+            Toggle(isOn: Binding(
+                get: { model.selectedThreadIds.contains(paused.threadId) },
+                set: { on in
+                    if on {
+                        model.selectedThreadIds.insert(paused.threadId)
+                    } else {
+                        model.selectedThreadIds.remove(paused.threadId)
+                    }
                 }
+            )) {
+                HStack(spacing: 6) {
+                    Text("–")
+                        .foregroundStyle(.secondary)
+                    Text(paused.title)
+                        .font(.subheadline)
+                        .lineLimit(1)
+                    if let goal = model.goalStatuses[paused.threadId] {
+                        goalBadge(goal)
+                    }
+                    Spacer(minLength: 4)
+                    if showRecovery, let hint = paused.recoveryHint {
+                        Text(cleanHint(hint))
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(palette.accent)
+                    }
+                }
+                .contentShape(Rectangle())
+                // 双击在 Codex 中打开该对话
+                .onTapGesture(count: 2) {
+                    model.openInCodex(threadId: paused.threadId)
+                }
+                .help(L("双击在 Codex 中打开该对话", "Double-click to open in Codex"))
             }
-        )) {
-            HStack(spacing: 6) {
-                Text("–")
+            .toggleStyle(.checkbox)
+
+            Menu {
+                Button {
+                    model.ignoreThread(paused)
+                } label: {
+                    Label(L("忽略（仅本 App 隐藏）", "Ignore (hide in this app only)"),
+                          systemImage: "eye.slash")
+                }
+                Button(role: .destructive) {
+                    model.requestDelete(paused)
+                } label: {
+                    Label(L("删除对话…", "Delete chat…"), systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
                     .foregroundStyle(.secondary)
-                Text(paused.title)
-                    .font(.subheadline)
-                    .lineLimit(1)
-                if let goal = model.goalStatuses[paused.threadId] {
-                    goalBadge(goal)
-                }
-                Spacer(minLength: 4)
-                if showRecovery, let hint = paused.recoveryHint {
-                    Text(cleanHint(hint))
-                        .font(.caption)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(palette.accent)
-                }
             }
-            .contentShape(Rectangle())
-            // 双击在 Codex 中打开该对话
-            .onTapGesture(count: 2) {
-                model.openInCodex(threadId: paused.threadId)
-            }
-            .help(L("双击在 Codex 中打开该对话", "Double-click to open in Codex"))
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(model.isDeleting)
+            .help(L("忽略或删除该对话", "Ignore or delete this chat"))
         }
-        .toggleStyle(.checkbox)
+        .contextMenu {
+            Button {
+                model.ignoreThread(paused)
+            } label: {
+                Label(L("忽略（仅本 App 隐藏）", "Ignore (hide in this app only)"),
+                      systemImage: "eye.slash")
+            }
+            Button(role: .destructive) {
+                model.requestDelete(paused)
+            } label: {
+                Label(L("删除对话…", "Delete chat…"), systemImage: "trash")
+            }
+        }
     }
 
     private func goalBadge(_ status: GoalStatus) -> some View {

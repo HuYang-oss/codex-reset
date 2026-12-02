@@ -21,4 +21,7 @@ if [ -d "$PLUGIN_DIR" ] && [ "$(xcode-select -p 2>/dev/null)" = "/Library/Develo
     ARGS+=(-Xswiftc -external-plugin-path -Xswiftc "$PLUGIN")
 fi
 
+# 允许传入 --filter 等附加参数（例如只跑真实 CLI 的隔离集成测试）。
+ARGS+=("$@")
+
 swift "${ARGS[@]}"

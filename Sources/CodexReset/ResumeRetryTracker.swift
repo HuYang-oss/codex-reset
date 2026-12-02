@@ -94,6 +94,13 @@ final class ResumeRetryTracker {
         if records.count != old { persist() }
     }
 
+    /// 删除对话后清理该线程的所有发送/重试记录。
+    func clear(threadId: String) {
+        let old = records.count
+        records.removeAll { $0.threadId == threadId }
+        if records.count != old { persist() }
+    }
+
     private func persist() {
         if let data = try? JSONEncoder().encode(records) {
             defaults.set(data, forKey: Self.storageKey)

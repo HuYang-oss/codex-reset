@@ -36,4 +36,14 @@ final class HandledFailures {
         }
         defaults.set(recentKeys, forKey: Self.storageKey)
     }
+
+    /// 删除对话后清理其所有失败 turn 记录，避免留下无主账本。
+    func remove(threadId: String) {
+        let prefix = "\(threadId):"
+        let old = recentKeys.count
+        recentKeys.removeAll { $0.hasPrefix(prefix) }
+        guard recentKeys.count != old else { return }
+        knownKeys = Set(recentKeys)
+        defaults.set(recentKeys, forKey: Self.storageKey)
+    }
 }

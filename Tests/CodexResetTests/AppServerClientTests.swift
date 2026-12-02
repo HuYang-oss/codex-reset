@@ -71,6 +71,78 @@ struct AppServerClientTests {
     }
 }
 
+@Suite("Thread writer lock release")
+struct ThreadWriterLockReleaseTests {
+    @Test("releaseThread unsubscribes and verifies the thread unloaded")
+    func releaseVerifiesUnload() async throws {
+        let transport = FakeTransport()
+        transport.handler = { method, _, _ in
+            switch method {
+            case "initialize": return [:]
+            case "thread/unsubscribe": return ["status": "unsubscribed"]
+            case "thread/loaded/list": return ["data": []]
+            default: return nil
+            }
+        }
+        let client = AppServerClient(transport: transport)
+        try client.connect()
+        try await client.initialize()
+        let engine = AutoContinueEngine(codexHome: "/tmp/codexreset-test-home")
+
+        let result = await engine.releaseThread(
+            client: client, threadId: "thread-1", reason: "test"
+        )
+
+        #expect(result.verified)
+        #expect(result.detail.contains("已卸载线程"))
+        #expect(transport.sentMethods.contains("thread/unsubscribe"))
+        #expect(transport.sentMethods.contains("thread/loaded/list"))
+    }
+
+    @Test("releaseThread does not claim success when unload is unconfirmed")
+    func releaseUnconfirmed() async throws {
+        let transport = FakeTransport()
+        transport.handler = { method, _, _ in
+            switch method {
+            case "initialize": return [:]
+            case "thread/unsubscribe": return ["status": "unsubscribed"]
+            case "thread/loaded/list": return ["data": ["thread-1"]]
+            default: return nil
+            }
+        }
+        let client = AppServerClient(transport: transport)
+        try client.connect()
+        try await client.initialize()
+        let engine = AutoContinueEngine(codexHome: "/tmp/codexreset-test-home")
+
+        let result = await engine.releaseThread(
+            client: client, threadId: "thread-1", reason: "test",
+            unloadTimeout: 0.2
+        )
+
+        #expect(!result.verified)
+        #expect(result.detail.contains("尚未确认"))
+    }
+
+    @Test("Own app-server disables the 60s thread unload delay")
+    func ownServerArgumentsDisableUnloadDelay() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let withoutAuth = StdioTransport.appServerArguments(codexHome: home.path)
+        #expect(withoutAuth == ["-c", "thread_unload_delay_secs=0", "app-server"])
+        #expect(!withoutAuth.joined(separator: " ").contains("cli_auth_credentials_store"))
+
+        FileManager.default.createFile(atPath: home.appendingPathComponent("auth.json").path,
+                                       contents: Data())
+        let withAuth = StdioTransport.appServerArguments(codexHome: home.path)
+        #expect(withAuth.contains("thread_unload_delay_secs=0"))
+        #expect(withAuth.joined(separator: " ").contains("cli_auth_credentials_store"))
+        #expect(withAuth.last == "app-server")
+    }
+}
+
 private final class FakeTransport: AppServerTransport {
     var onText: ((String) -> Void)?
     var onClose: ((Swift.Error?) -> Void)?
