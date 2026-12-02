@@ -303,7 +303,9 @@ final class AppModel: ObservableObject {
     /// 无头查询：连接、读取用量与暂停线程并打印
     func runHeadlessQuery() async {
         await connectAndBegin()
-        // 轮询等待用量返回（最多 20 秒）
+        // dispatchMain 不会驱动 RunLoop.main 的 Timer；无头模式直接做一次刷新。
+        await performRefresh()
+        // 等待用量返回（最多 20 秒）
         for _ in 0..<20 {
             if rateLimits != nil || connectionMode == "none" { break }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -461,20 +463,23 @@ final class AppModel: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
         pollTick += 1
-        await refreshPausedThreadsAsync()
-        await refreshSelectedTurnStatusesAsync()
-        await reconcileRecoveryRecordsAsync()
-        if panelVisible || Date().timeIntervalSince(lastAllThreadsRefresh) > 300 {
-            await refreshAllThreadsAsync()
-            lastAllThreadsRefresh = Date()
-        }
         if panelVisible || pollTick % 5 == 0 {
             accessibilityAuthorized = AppleScriptAutomation.hasAccessibilityPermission()
         }
+        // 额度是最关键的信号：先读额度，再做可能被数据库 BUSY 拖慢的列表扫描。
         if let current = client {
             await refreshRateLimits(client: current)
         } else if !isConnecting && Date() >= nextReconnectAt {
             await connectAndBegin()
+        }
+        await refreshPausedThreadsAsync()
+        await refreshSelectedTurnStatusesAsync()
+        await reconcileRecoveryRecordsAsync()
+        // 全部对话只在面板可见时刷新；关闭时无需为不可见的列表扫描数据库，
+        // 也不需要在每次轮询后重建菜单栏依赖。面板打开会显式刷新。
+        if panelVisible {
+            await refreshAllThreadsAsync()
+            lastAllThreadsRefresh = Date()
         }
     }
 
