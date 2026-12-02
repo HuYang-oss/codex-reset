@@ -71,7 +71,16 @@ final class StdioTransport: AppServerTransport {
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binaryPath)
-        proc.arguments = ["app-server"]
+        // launchd 启动的 App 访问登录 Keychain 可能失败；本机存在 auth.json 时
+        // 让 Codex 使用文件凭据（仅进程参数，不修改 ~/.codex/config.toml）。
+        if FileManager.default.fileExists(atPath: codexHome + "/auth.json") {
+            proc.arguments = [
+                "-c", "cli_auth_credentials_store=\"file\"",
+                "app-server"
+            ]
+        } else {
+            proc.arguments = ["app-server"]
+        }
 
         var env = ProcessInfo.processInfo.environment
         env["CODEX_HOME"] = codexHome

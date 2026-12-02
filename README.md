@@ -225,6 +225,9 @@ from fork review:
   composer, and a 22-character unsent draft; it reported
   `wouldRefuseDraft=true` without clicking or typing. This verifies the GUI
   safety gate, not GUI delivery.
+- Installed build (2026-12-03): launchd PID 15641 with its own stdio app-server
+  PID 15648; quota reads succeed after the file-credential-store fix; other
+  Codex/VS Code/exec-server PIDs unchanged; `config.toml` hash unchanged.
 - **Not yet live-verified:** an actual quota reset resuming a real task; GUI
   fallback delivery to a real disposable chat (needs Accessibility and user
   consent); lock-screen deferral on a real lock; weekly reset; multi-day
@@ -245,8 +248,13 @@ from fork review:
   the composer; live validation on a disposable chat is required.
 - Automatic screen-lock prevention is intentionally not implemented. The app
   only detects locks and defers GUI input.
-- Rollback: keep the pre-install `/Applications/CodexReset.app` backup and the
+ - Rollback: keep the pre-install `/Applications/CodexReset.app` backup and the
   original LaunchAgent state; restore them to return to the previous build.
+- launchd may not have the same login-keychain access as a terminal launch.
+  When `~/.codex/auth.json` exists, the private app-server is started with
+  `-c cli_auth_credentials_store="file"` (process argument only; no
+  `config.toml` change). This is required for quota reads under LaunchAgent on
+  the tested Mac.
 
 ## License
 
