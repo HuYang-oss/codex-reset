@@ -277,8 +277,9 @@ final class SQLiteReader {
 
     private func open(_ path: String) -> OpaquePointer? {
         var db: OpaquePointer?
-        // 用 READWRITE 而非 READONLY：WAL 模式数据库在并发写时 readonly 打开可能失败
-        let rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nil)
+        // CodexReset 只读 Codex 的本地状态库。READONLY + query_only 双重保证
+        // 不会在并发写入时修改用户数据库（WAL 库在 -shm 存在时可只读打开）。
+        let rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil)
         guard rc == SQLITE_OK else {
             let msg = (db.flatMap { sqlite3_errmsg($0) }).flatMap { String(cString: $0) } ?? "rc=\(rc)"
             #if DEBUG
@@ -288,92 +289,12 @@ final class SQLiteReader {
             return nil
         }
         sqlite3_busy_timeout(db, 5000)
+        sqlite3_exec(db, "PRAGMA query_only = ON", nil, nil, nil)
         return db
     }
 }
 
-// MARK: - config.toml 读取
+// CodexReset intentionally does not read or write ~/.codex/config.toml.
+// The old remote_control toggle was removed by Codex 0.173.0, and leaving the
+// writing code in place would violate the "do not modify user configs" rule.
 
-/// 读取 ~/.codex/config.toml 中的相关配置
-struct CodexConfig {
-    let remoteControlEnabled: Bool
-
-    static func load(codexHome: String) -> CodexConfig {
-        let path = codexHome + "/config.toml"
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
-            return CodexConfig(remoteControlEnabled: false)
-        }
-        var remoteControl = false
-        var inFeatures = false
-        for rawLine in content.components(separatedBy: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("[") && line.hasSuffix("]") {
-                inFeatures = (line == "[features]")
-                continue
-            }
-            if inFeatures && line.hasPrefix("remote_control") {
-                remoteControl = line.lowercased().contains("true")
-            }
-        }
-        return CodexConfig(remoteControlEnabled: remoteControl)
-    }
-
-    /// 写入 [features] remote_control = true/false（保留原有内容；需重启 Codex 桌面 app 生效）
-    /// 注意：必须复用已有的 [features] 段，不能重复定义，否则 TOML 报 duplicate key
-    @discardableResult
-    static func setRemoteControl(codexHome: String, enabled: Bool) -> Bool {
-        let path = codexHome + "/config.toml"
-        let content = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-        var lines = content.components(separatedBy: "\n")
-        let value = enabled ? "true" : "false"
-
-        // 找到所有段标题行（以 [ 开头 ] 结尾）
-        let sectionIndices = lines.indices.filter {
-            let t = lines[$0].trimmingCharacters(in: .whitespaces)
-            return t.hasPrefix("[") && t.hasSuffix("]")
-        }
-        // 定位 [features] 段
-        var featuresStart: Int?
-        for idx in sectionIndices where lines[idx].trimmingCharacters(in: .whitespaces) == "[features]" {
-            featuresStart = idx
-            break
-        }
-
-        var modified = false
-        if let start = featuresStart {
-            // 段范围：start ..< 下一个段标题（或文件末尾）
-            let end = sectionIndices.first(where: { $0 > start }) ?? lines.count
-            var inserted = false
-            for i in start..<end {
-                if lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("remote_control") {
-                    lines[i] = "remote_control = \(value)"
-                    inserted = true
-                    modified = true
-                    break
-                }
-            }
-            if !inserted {
-                // 在段内末尾插入
-                lines.insert("remote_control = \(value)", at: end)
-                modified = true
-            }
-        } else {
-            // 完全没有 [features] 段才追加新段
-            while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
-                lines.removeLast()
-            }
-            lines.append("")
-            lines.append("[features]")
-            lines.append("remote_control = \(value)")
-            modified = true
-        }
-
-        guard modified else { return true }
-        do {
-            try lines.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8)
-            return true
-        } catch {
-            return false
-        }
-    }
-}

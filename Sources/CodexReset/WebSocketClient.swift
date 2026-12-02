@@ -1,8 +1,14 @@
 import Foundation
+import CryptoKit
 
 /// 极简 WebSocket 客户端：支持 TCP (ws://host:port) 与 Unix domain socket 两种传输，
 /// 用于连接 Codex app-server（协议：HTTP Upgrade 握手 + WebSocket 帧承载 JSON-RPC）。
 final class WebSocketClient {
+    private static let webSocketGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    /// app-server 的消息都是小型 JSON-RPC 响应；限制帧大小可防止
+    /// 本地异常进程诱导本 App 分配无限内存。
+    private static let maxFrameBytes = 64 * 1024 * 1024
+
     enum Transport {
         case tcp(host: String, port: UInt16)
         case unix(path: String)
@@ -62,13 +68,12 @@ final class WebSocketClient {
         guard !isClosed else { return }
         isClosed = true
         if fd >= 0 {
-            if let frame = try? Self.makeMaskedFrame(payload: [], opcode: 0x8) {
-                writeLock.lock()
-                _ = frame.withUnsafeBytes { buf in
-                    try? Self.writeAll(fd, buf.bindMemory(to: UInt8.self).baseAddress!, buf.count)
-                }
-                writeLock.unlock()
+            let frame = Self.makeMaskedFrame(payload: [], opcode: 0x8)
+            writeLock.lock()
+            _ = frame.withUnsafeBytes { buf in
+                try? Self.writeAll(fd, buf.bindMemory(to: UInt8.self).baseAddress!, buf.count)
             }
+            writeLock.unlock()
             Darwin.close(fd)
             fd = -1
         }
@@ -96,9 +101,22 @@ final class WebSocketClient {
             if n <= 0 { throw Error.handshakeFailed("handshake 期间连接关闭") }
             buffer.append(byte)
         }
-        guard let header = String(data: buffer, encoding: .utf8),
-              header.hasPrefix("HTTP/1.1 101") else {
-            throw Error.handshakeFailed(String(data: buffer, encoding: .utf8) ?? "无效握手响应")
+        guard let header = String(data: buffer, encoding: .utf8) else {
+            throw Error.handshakeFailed("无效握手响应")
+        }
+        let expectedAccept = Data(
+            Insecure.SHA1.hash(data: Data((key + Self.webSocketGUID).utf8))
+        ).base64EncodedString()
+        let lines = header.components(separatedBy: "\r\n")
+        guard lines.first?.hasPrefix("HTTP/1.1 101") == true else {
+            throw Error.handshakeFailed(header)
+        }
+        let accept = lines.first { $0.lowercased().hasPrefix("sec-websocket-accept:") }?
+            .split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            .last?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        guard accept == expectedAccept else {
+            throw Error.handshakeFailed("WebSocket 握手校验失败")
         }
     }
 
@@ -118,10 +136,9 @@ final class WebSocketClient {
                     return
                 case 0x9: // ping -> pong
                     writeLock.lock()
-                    if let pong = try? Self.makeMaskedFrame(payload: payload, opcode: 0xA) {
-                        _ = pong.withUnsafeBytes { buf in
-                            try? Self.writeAll(fd, buf.bindMemory(to: UInt8.self).baseAddress!, buf.count)
-                        }
+                    let pong = Self.makeMaskedFrame(payload: payload, opcode: 0xA)
+                    _ = pong.withUnsafeBytes { buf in
+                        try? Self.writeAll(fd, buf.bindMemory(to: UInt8.self).baseAddress!, buf.count)
                     }
                     writeLock.unlock()
                 default:
@@ -142,6 +159,7 @@ final class WebSocketClient {
     private static func openTCP(host: String, port: UInt16) throws -> Int32 {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Error.connectionFailed("socket() 失败") }
+        disableSigPipe(fd)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = CFSwapInt16HostToBig(port)
@@ -161,6 +179,7 @@ final class WebSocketClient {
     private static func openUnix(path: String) throws -> Int32 {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Error.connectionFailed("socket() 失败") }
+        disableSigPipe(fd)
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(path.utf8)
@@ -185,6 +204,12 @@ final class WebSocketClient {
             throw Error.connectionFailed("Unix socket 连接失败 errno=\(errno)")
         }
         return fd
+    }
+
+    /// 防止对端关闭后 write() 触发 SIGPIPE 直接结束进程。
+    private static func disableSigPipe(_ fd: Int32) {
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
     }
 
     private static func writeAll(_ fd: Int32, _ buf: UnsafePointer<UInt8>, _ len: Int) throws {
@@ -230,7 +255,13 @@ final class WebSocketClient {
             let ext = try readExact(fd, 8)
             var v: UInt64 = 0
             for b in ext { v = (v << 8) | UInt64(b) }
+            guard v <= UInt64(Self.maxFrameBytes) else {
+                throw Error.connectionFailed("WebSocket 帧过大: \(v) 字节")
+            }
             len = Int(v)
+        }
+        guard len >= 0, len <= Self.maxFrameBytes else {
+            throw Error.connectionFailed("WebSocket 帧过大: \(len) 字节")
         }
         var mask: [UInt8] = []
         if masked { mask = try readExact(fd, 4) }

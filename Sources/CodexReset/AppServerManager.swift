@@ -1,8 +1,10 @@
 import Foundation
 
 /// 管理 app-server 连接：
-/// 1. 优先连接桌面 Codex app 的 remote-control socket（同一实例，可无缝继续桌面持有的线程）
+/// 1. 如果旧版 Codex 提供了 remote-control Unix socket，优先复用它
 /// 2. 否则自起一个独立 app-server 实例（共享同一 CODEX_HOME 的 auth 与 sqlite）
+///
+/// 安全约束：只终止本类通过 Process 启动的子进程，绝不按命令行模式杀进程。
 final class AppServerManager {
     enum Mode: String {
         case desktopControl = "desktop-control"
@@ -12,7 +14,10 @@ final class AppServerManager {
 
     let codexHome: String
     private var ownProcess: Process?
+    private var ownErrorPipe: Pipe?
     private(set) var mode: Mode = .none
+    /// 最近一次解析到的 Codex CLI 路径（用于日志与排障）
+    private(set) var resolvedBinaryPath: String?
     /// 最近一次 spawn 的错误输出（stderr）
     private var lastSpawnError: String?
 
@@ -20,7 +25,7 @@ final class AppServerManager {
         self.codexHome = codexHome
     }
 
-    /// remote-control 控制 socket 路径
+    /// 旧版 Codex 的 remote-control 控制 socket 路径
     var controlSocketPath: String {
         codexHome + "/app-server-control/app-server-control.sock"
     }
@@ -29,7 +34,8 @@ final class AppServerManager {
         FileManager.default.fileExists(atPath: controlSocketPath)
     }
 
-    /// 尝试连接桌面 app 的控制 socket（Path A）
+    /// 尝试连接旧版桌面 app 的控制 socket（Path A）。
+    /// 新版 Codex 已移除该功能，因此这里失败是正常情况。
     func connectToDesktopControl() throws -> AppServerClient? {
         guard controlSocketExists() else { return nil }
         let ws = WebSocketClient(transport: .unix(path: controlSocketPath))
@@ -39,27 +45,47 @@ final class AppServerManager {
             mode = .desktopControl
             return client
         } catch {
+            client.close()
+            mode = .none
             return nil
         }
     }
 
-    /// 自起一个独立 app-server 实例（Path 备用 / 只读查询）
+    /// 自起一个独立 app-server 实例（当前 Codex 的主要通道）。
     func startOwnServer() throws -> AppServerClient {
+        // Never reuse a stale child from a previous failed attempt.
+        stopOwnServer()
+
+        let resolution: CodexCLIResolver.Resolution
+        switch CodexCLIResolver.resolve() {
+        case .success(let value):
+            resolution = value
+        case .failure(let error):
+            throw error
+        }
+        resolvedBinaryPath = resolution.path
+
         let port = try Self.freePort()
-        let binary = Self.codexBinaryPath()
+        lastSpawnError = nil
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: binary)
+        proc.executableURL = URL(fileURLWithPath: resolution.path)
         proc.arguments = ["app-server", "--listen", "ws://127.0.0.1:\(port)"]
         var env = ProcessInfo.processInfo.environment
         env["CODEX_HOME"] = codexHome
-        // launchd 等最小环境下 PATH 不含 /usr/local/bin，显式补全
-        env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        // launchd 等最小环境下 PATH 不含用户安装目录。把 CLI 所在目录放在
+        // 最前面，既能让 shell 包装器找到 node，也不改变 Codex 自身的 PATH 语义。
+        let binaryDir = URL(fileURLWithPath: resolution.path).deletingLastPathComponent().path
+        let pathDirs = [binaryDir, "/opt/homebrew/bin", "/usr/local/bin",
+                        "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        env["PATH"] = pathDirs.joined(separator: ":")
         proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
+
         // 捕获 stderr 便于排查（EOF 时必须移除 handler，避免空转）
         let errPipe = Pipe()
         proc.standardError = errPipe
+        ownErrorPipe = errPipe
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             if data.isEmpty {
@@ -70,19 +96,30 @@ final class AppServerManager {
                 self?.lastSpawnError = (self?.lastSpawnError ?? "") + s
             }
         }
-        try proc.run()
+
+        do {
+            try proc.run()
+        } catch {
+            stopOwnServer()
+            throw WebSocketClient.Error.connectionFailed(
+                "无法启动 Codex CLI（\(resolution.path)）: \(error)"
+            )
+        }
         ownProcess = proc
 
-        // 等待 /readyz
-        let deadline = Date().addingTimeInterval(20)
+        // 等待 app-server 接受 TCP 连接（最多 15 秒）
+        let deadline = Date().addingTimeInterval(15)
         var ready = false
         while Date() < deadline {
             if Self.pingReady(port: port) { ready = true; break }
-            Thread.sleep(forTimeInterval: 0.3)
+            Thread.sleep(forTimeInterval: 0.2)
         }
         if !ready {
-            proc.terminate()
-            throw WebSocketClient.Error.connectionFailed("独立 app-server 启动超时: \(lastSpawnError ?? "无输出")")
+            let detail = lastSpawnError ?? "无输出"
+            stopOwnServer()
+            throw WebSocketClient.Error.connectionFailed(
+                "独立 app-server 启动超时（\(resolution.path)）: \(detail)"
+            )
         }
 
         let ws = WebSocketClient(transport: .tcp(host: "127.0.0.1", port: port))
@@ -97,11 +134,32 @@ final class AppServerManager {
         }
     }
 
+    /// 只终止本类持有的子进程；绝不匹配其他 Codex/Agent 进程。
     func stopOwnServer() {
-        if let proc = ownProcess, proc.isRunning {
-            proc.terminate()
+        ownErrorPipe?.fileHandleForReading.readabilityHandler = nil
+        try? ownErrorPipe?.fileHandleForReading.close()
+        ownErrorPipe = nil
+
+        if let proc = ownProcess {
+            if proc.isRunning {
+                proc.terminate()
+                let deadline = Date().addingTimeInterval(2)
+                while proc.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+                if proc.isRunning {
+                    // Still our own child; force it down so it cannot keep a
+                    // thread writer lock after CodexReset exits.
+                    kill(proc.processIdentifier, SIGKILL)
+                }
+            }
+            ownProcess = nil
         }
-        ownProcess = nil
+        if mode == .ownServer { mode = .none }
+    }
+
+    deinit {
+        stopOwnServer()
     }
 
     // MARK: - 辅助
@@ -147,21 +205,5 @@ final class AppServerManager {
             }
         }
         return CFSwapInt16BigToHost(out.sin_port)
-    }
-
-    static func codexBinaryPath() -> String {
-        // 优先使用真实的原生二进制，避免 node 包装器在 launchd 等最小环境下找不到 node
-        let vendorBinary = "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex"
-        let candidates = [
-            ProcessInfo.processInfo.environment["CODEX_CLI_PATH"],
-            vendorBinary,
-            "/usr/local/bin/codex",
-            "/opt/homebrew/bin/codex",
-            "/Applications/Codex.app/Contents/Resources/codex"
-        ]
-        for path in candidates.compactMap({ $0 }) where FileManager.default.isExecutableFile(atPath: path) {
-            return path
-        }
-        return "/usr/local/bin/codex"
     }
 }

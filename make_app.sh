@@ -10,8 +10,19 @@ APP_NAME="CodexReset"
 BUNDLE_ID="com.codexreset.CodexReset"
 
 # 1. 编译 release
-echo "==> swift build -c release"
-swift build -c release
+# 本机只有 Command Line Tools 时，默认 SDK 27.2 缺少 SwiftUIMacros 插件，
+# 会导致 @State/@AppStorage 编译失败；26.5 SDK 可正常构建。可用
+# CODEXRESET_SDK=/path/to/MacOSX.sdk 覆盖。
+SDK_PATH="${CODEXRESET_SDK:-}"
+if [ -z "$SDK_PATH" ] && [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
+    SDK_PATH="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+fi
+BUILD_ARGS=(-c release)
+if [ -n "$SDK_PATH" ]; then
+    BUILD_ARGS+=(--sdk "$SDK_PATH")
+fi
+echo "==> swift build ${BUILD_ARGS[*]}"
+swift build "${BUILD_ARGS[@]}"
 
 BIN=".build/release/$APP_NAME"
 if [ ! -f "$BIN" ]; then
@@ -31,8 +42,9 @@ APP="$INSTALL_DIR/$APP_NAME.app"
 echo "==> 组装 $APP"
 
 # 3. 用 logo.png 生成应用图标（支持透明底/不规则：居中补透明画布 + LANCZOS 高质量缩放）
+# 默认复用仓库里已生成的 AppIcon.icns；需要更新图标时显式设置 REGENERATE_ICON=1。
 ICON_SRC="Resources/AppIcon.icns"
-if [ -f "logo.png" ]; then
+if [ "${REGENERATE_ICON:-0}" = "1" ] && [ -f "logo.png" ]; then
     echo "==> 从 logo.png 生成 AppIcon.icns（透明底/不规则）"
     if ! python3 Resources/generate_icon.py logo.png "$ICON_SRC" 2>/dev/null; then
         echo "    PIL 不可用，回退 sips 生成（需方形源图）"
@@ -49,6 +61,10 @@ if [ -f "logo.png" ]; then
         iconutil -c icns "$ICONSET_DIR" -o "$ICON_SRC" 2>/dev/null || true
         rm -rf "$(dirname "$ICONSET_DIR")"
     fi
+fi
+if [ ! -f "$ICON_SRC" ]; then
+    echo "错误：找不到 $ICON_SRC（可设置 REGENERATE_ICON=1 从 logo.png 生成）" >&2
+    exit 1
 fi
 
 # 4. 组装 bundle

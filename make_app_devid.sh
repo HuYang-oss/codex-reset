@@ -27,8 +27,18 @@ fi
 echo "==> 使用证书：$DEV_ID"
 
 # 2. 编译 release
-echo "==> swift build -c release"
-swift build -c release
+# 本机只有 Command Line Tools 时，默认 SDK 27.2 缺少 SwiftUIMacros 插件；
+# 26.5 SDK 可正常构建。可用 CODEXRESET_SDK 覆盖。
+SDK_PATH="${CODEXRESET_SDK:-}"
+if [ -z "$SDK_PATH" ] && [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
+    SDK_PATH="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+fi
+BUILD_ARGS=(-c release)
+if [ -n "$SDK_PATH" ]; then
+    BUILD_ARGS+=(--sdk "$SDK_PATH")
+fi
+echo "==> swift build ${BUILD_ARGS[*]}"
+swift build "${BUILD_ARGS[@]}"
 
 # 3. 组装 bundle（临时目录）
 BUILD_DIR="$(mktemp -d)"

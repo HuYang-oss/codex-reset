@@ -48,7 +48,6 @@ final class AppModel: ObservableObject {
     @Published var isWorking = false {
         didSet { updateIdleSleepPrevention() }
     }
-    @Published var remoteControlEnabled: Bool
     /// 语言设置：system / zh / en（切换后写回 UserDefaults 并通过 objectWillChange 触发界面刷新）
     @Published var language: String {
         didSet {
@@ -71,9 +70,16 @@ final class AppModel: ObservableObject {
     private let idleSleepManager = IdleSleepManager()
     private var client: AppServerClient?
     private var timer: Timer?
+    private var reconnectTimer: Timer?
     /// 记录上一次是否处于「已到上限」状态，用于恢复检测
     private var wasLimited = false
     private var autoContinueRunning = false
+
+    // 断线重连状态：只针对本地 app-server，不影响 Codex 桌面 app 或其他 Agent。
+    private var isConnecting = false
+    private var reconnectAttempt = 0
+    private var nextReconnectAt = Date.distantPast
+    private var hasLoggedConnectionFailure = false
 
     init(codexHome: String = AppModel.defaultCodexHome()) {
         self.codexHome = codexHome
@@ -84,13 +90,9 @@ final class AppModel: ObservableObject {
         self.autoContinue = UserDefaults.standard.object(forKey: "autoContinue") as? Bool ?? true
         self.keepAwakeForSelectedTasks = UserDefaults.standard.bool(forKey: "keepAwakeForSelectedTasks")
         self.continueCommand = UserDefaults.standard.string(forKey: "continueCommand") ?? L("继续", "Continue")
-        self.remoteControlEnabled = CodexConfig.load(codexHome: codexHome).remoteControlEnabled
         self.language = UserDefaults.standard.string(forKey: "language") ?? "system"
         engine.onLog = { [weak self] zh, en in
             Task { @MainActor in self?.appendLog(zh, en) }
-        }
-        engine.onNeedRestartCodex = { [weak self] in
-            Task { @MainActor in self?.notifyRestartCodex() }
         }
         engine.onNeedAccessibility = { [weak self] in
             Task { @MainActor in self?.notifyNeedAccessibility() }
@@ -117,20 +119,33 @@ final class AppModel: ObservableObject {
     }
 
     func connectAndBegin() async {
-        // 1) 优先桌面 control socket（Path A）
+        guard !isConnecting else { return }
+        isConnecting = true
+        defer { isConnecting = false }
+
+        cancelReconnectTimer()
+        nextReconnectAt = .distantPast
+
+        // 1) 旧版桌面 control socket（新版 Codex 已移除，存在才尝试）
         if let desktop = try? manager.connectToDesktopControl() {
-            client = desktop
             do {
                 try await desktop.initialize()
+                client = desktop
                 connectionMode = "desktop-control"
-                appendLog("已连接桌面 Codex app-server（remote-control）", "Connected to the desktop Codex app-server (remote-control)")
+                resetReconnectState()
+                appendLog("已连接旧版桌面 Codex control socket", "Connected to the legacy desktop Codex control socket")
             } catch {
-                appendLog("桌面 control 初始化失败，改用独立实例: \(error)", "Desktop control init failed; falling back to a standalone instance: \(error)")
-                client = nil
-                await startOwnServerFallback()
+                desktop.close()
+                appendLog("桌面 control 初始化失败，改用独立实例: \(error)",
+                          "Desktop control init failed; falling back to a standalone instance: \(error)")
+                _ = await startOwnServerFallback()
             }
         } else {
-            await startOwnServerFallback()
+            _ = await startOwnServerFallback()
+        }
+
+        if client == nil {
+            scheduleReconnect()
         }
         startPolling()
     }
@@ -144,6 +159,7 @@ final class AppModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
         print("mode=\(connectionMode)")
+        print("cli=\(manager.resolvedBinaryPath ?? "nil")")
         print("lastError=\(lastError ?? "nil")")
         if let rl = rateLimits {
             print("plan=\(rl.rateLimits.planType ?? "?")")
@@ -157,7 +173,7 @@ final class AppModel: ObservableObject {
         for p in pausedThreads {
             print("pausedThread=\(p.threadId) | \(p.title) | \(p.cwd) | \(p.recoveryHint ?? "")")
         }
-        manager.stopOwnServer()
+        shutdownConnections()
     }
 
     /// 无头模式：连接后立即继续指定线程，打印结果
@@ -170,55 +186,60 @@ final class AppModel: ObservableObject {
             fallbackToGUI: false
         )
         print("continueResult=\(ok)")
-        manager.stopOwnServer()
+        shutdownConnections()
     }
 
     /// 退出：清理自起的 app-server 子进程
     func quit() {
-        idleSleepManager.stop()
-        manager.stopOwnServer()
+        shutdownConnections()
         NSApp.terminate(nil)
     }
 
     /// 收到终止信号时的清理（launchd 停止 / kill）
     func stopAndExit() {
-        idleSleepManager.stop()
-        manager.stopOwnServer()
+        shutdownConnections()
         exit(0)
     }
 
-    /// 开关 remote_control（写入 config.toml，需重启 Codex 桌面 app 后生效）
-    func setRemoteControl(_ enabled: Bool) {
-        if CodexConfig.setRemoteControl(codexHome: codexHome, enabled: enabled) {
-            remoteControlEnabled = enabled
-            let v = enabled ? "true" : "false"
-            appendLog("已写入 [features] remote_control = \(v)，请重启 Codex 桌面 app 后生效",
-                      "Wrote [features] remote_control = \(v); restart the Codex desktop app to take effect")
-            notify(title: enabled ? "已启用 remote_control" : "已关闭 remote_control",
-                   body: enabled ? "请重启 Codex 桌面 app，之后即可通过官方协议自动继续对话" : "已关闭，之后使用 app-server + GUI 兜底通道")
-        } else {
-            appendLog("写入 config.toml 失败", "Failed to write config.toml")
-        }
+    private func shutdownConnections() {
+        client?.close()
+        client = nil
+        timer?.invalidate()
+        timer = nil
+        cancelReconnectTimer()
+        idleSleepManager.stop()
+        manager.stopOwnServer()
     }
 
-    private func startOwnServerFallback() async {
+    private func startOwnServerFallback() async -> Bool {
         do {
             let own = try manager.startOwnServer()
-            client = own
             do {
                 try await own.initialize()
+                client = own
                 connectionMode = "own-server"
-                appendLog("已自起独立 app-server 实例", "Started a standalone app-server instance")
+                resetReconnectState()
+                let cli = manager.resolvedBinaryPath ?? "未知"
+                appendLog("已自起独立 app-server 实例（CLI: \(cli)）",
+                          "Started a standalone app-server instance (CLI: \(cli))")
+                return true
             } catch {
+                own.close()
+                manager.stopOwnServer()
+                client = nil
                 connectionMode = "none"
-                appendLog("独立 app-server 初始化失败: \(error)", "Standalone app-server init failed: \(error)")
+                lastError = "app-server 初始化失败: \(error)"
+                appendLog("独立 app-server 初始化失败: \(error)",
+                          "Standalone app-server init failed: \(error)")
+                return false
             }
         } catch {
+            client = nil
             connectionMode = "none"
             let zhMsg = "app-server 启动失败: \(error)"
-            let enMsg = "app-server failed to start: \(error)"
             lastError = zhMsg
-            appendLog(zhMsg, enMsg)
+            appendLog(zhMsg, "app-server failed to start: \(error)")
+            return false
         }
     }
 
@@ -230,6 +251,56 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: - 断线重连
+
+    private func resetReconnectState() {
+        reconnectAttempt = 0
+        nextReconnectAt = .distantPast
+        hasLoggedConnectionFailure = false
+        cancelReconnectTimer()
+    }
+
+    private func scheduleReconnect() {
+        reconnectAttempt += 1
+        let delay = ReconnectPolicy.delay(forAttempt: reconnectAttempt)
+        nextReconnectAt = Date().addingTimeInterval(delay)
+        cancelReconnectTimer()
+        appendLog("app-server 暂不可用，将在 \(Int(delay)) 秒后重试（第 \(reconnectAttempt) 次）",
+                  "app-server is unavailable; retrying in \(Int(delay))s (attempt \(reconnectAttempt))")
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.client == nil, !self.isConnecting else { return }
+                await self.connectAndBegin()
+            }
+        }
+    }
+
+    private func cancelReconnectTimer() {
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+    }
+
+    /// 只有传输层问题才重连；服务端明确返回的 JSON-RPC 错误不应导致断线循环。
+    private func isTransportFailure(_ error: Error) -> Bool {
+        if let rpc = error as? JSONRPCError {
+            return rpc.code == -2 // request timeout
+        }
+        return true
+    }
+
+    private func handleConnectionFailure(_ error: Error) {
+        if !hasLoggedConnectionFailure {
+            hasLoggedConnectionFailure = true
+            appendLog("app-server 连接异常，将自动重试: \(error)",
+                      "app-server connection failed; retrying automatically: \(error)")
+        }
+        client?.close()
+        client = nil
+        manager.stopOwnServer()
+        connectionMode = "reconnecting"
+        scheduleReconnect()
+    }
+
     // MARK: - 刷新
 
     /// 刷新用量与暂停列表（暂停列表本地读取，不依赖 app-server 连接）
@@ -239,35 +310,19 @@ final class AppModel: ObservableObject {
         refreshAllThreads()
         accessibilityAuthorized = AppleScriptAutomation.hasAccessibilityPermission()
         checkControlSocketUpgrade()
-        warnRestartCodexIfNeeded()
-        guard let client else { return }
-        Task {
-            await refreshRateLimits(client: client)
+
+        if let current = client {
+            Task { await refreshRateLimits(client: current) }
+        } else if !isConnecting && Date() >= nextReconnectAt {
+            Task { await connectAndBegin() }
         }
     }
 
-    /// 是否已提示过重启 Codex（避免每 30s 重复弹）
-    private var warnedRestartCodex = false
-
-    /// remote_control 已配置但 socket 未出现：提示用户重启 Codex 桌面 app
-    private func warnRestartCodexIfNeeded() {
-        guard !warnedRestartCodex, connectionMode != "desktop-control" else { return }
-        if remoteControlEnabled && !manager.controlSocketExists() {
-            warnedRestartCodex = true
-            notifyRestartCodex()
-        }
-    }
-
-    private func notifyRestartCodex() {
-        appendLog("remote_control 已启用但未生效：请重启 Codex 桌面 app，之后自动继续将走官方协议（无需辅助功能权限）",
-                  "remote_control is enabled but not active yet: restart the Codex desktop app so auto-continue uses the official protocol (no accessibility permission needed)")
-        notify(title: "请重启 Codex 桌面 app", body: "remote_control 已开启，重启后本 App 会自动切换到官方协议通道继续对话")
-    }
-
-    /// 检测到 remote_control socket 出现时，自动从独立实例切换到桌面 app-server
+    /// 检测到旧版 remote_control socket 出现时，自动从独立实例切换到桌面 app-server
     private func checkControlSocketUpgrade() {
-        guard connectionMode != "desktop-control" else { return }
-        guard manager.controlSocketExists(),
+        guard !isConnecting,
+              connectionMode != "desktop-control",
+              manager.controlSocketExists(),
               let desktop = try? manager.connectToDesktopControl() else { return }
         Task {
             do {
@@ -275,13 +330,16 @@ final class AppModel: ObservableObject {
                 let old = client
                 client = desktop
                 connectionMode = "desktop-control"
-                appendLog("检测到 Codex remote-control socket，已切换到桌面 app-server 通道",
-                          "Detected the Codex remote-control socket; switched to the desktop app-server channel")
+                resetReconnectState()
+                appendLog("检测到 Codex control socket，已切换到桌面 app-server 通道",
+                          "Detected the Codex control socket; switched to the desktop app-server channel")
                 old?.close()
                 manager.stopOwnServer()
                 await refreshRateLimits(client: desktop)
             } catch {
-                appendLog("连接桌面 control socket 失败: \(error)", "Failed to connect to the desktop control socket: \(error)")
+                desktop.close()
+                appendLog("连接桌面 control socket 失败: \(error)",
+                          "Failed to connect to the desktop control socket: \(error)")
             }
         }
     }
@@ -291,12 +349,18 @@ final class AppModel: ObservableObject {
             let rl = try await client.requestDecoded("account/rateLimits/read", as: AccountRateLimits.self)
             rateLimits = rl
             lastError = nil
+            if reconnectAttempt > 0 || hasLoggedConnectionFailure {
+                resetReconnectState()
+            }
             checkRecovery(rl)
             trackWindowReset(rl)
             await autoContinueIfNeeded()
         } catch {
             lastError = "读取用量失败: \(error)"
             appendLog("读取用量失败: \(error)", "Failed to read usage: \(error)")
+            if isTransportFailure(error) {
+                handleConnectionFailure(error)
+            }
         }
     }
 
@@ -425,6 +489,13 @@ final class AppModel: ObservableObject {
         defer { autoContinueRunning = false }
         refreshPausedThreads()
         for paused in selectedTargets(onlyUsageLimited: true) {
+            // 用户可能在等待期间取消勾选或关闭自动继续；每一轮都重新检查，
+            // 避免“停止”开关只对下一次轮询生效。
+            guard autoContinue else {
+                appendLog("自动继续已关闭，停止本轮", "Auto-continue was disabled; stopping this round")
+                break
+            }
+            guard selectedThreadIds.contains(paused.threadId) else { continue }
             if engine.alreadyHandled(paused.threadId, failedTurnId: paused.failedTurnId) {
                 continue
             }
@@ -456,6 +527,10 @@ final class AppModel: ObservableObject {
 
     /// 手动立即继续：对所有勾选的对话（暂停 + 全部）执行继续
     func manualContinue() async {
+        guard !isWorking else {
+            appendLog("正在继续，忽略重复点击", "Already continuing; ignoring duplicate click")
+            return
+        }
         refreshPausedThreads()
         let targets = selectedTargets()
         guard !targets.isEmpty else {
@@ -463,13 +538,15 @@ final class AppModel: ObservableObject {
             return
         }
         for paused in targets {
+            guard selectedThreadIds.contains(paused.threadId) else { continue }
             await continueOne(paused: paused, auto: false)
         }
     }
 
     /// 在 Codex 桌面 app 中打开指定对话（官方深链 codex://threads/<id>）
     func openInCodex(threadId: String) {
-        guard let url = URL(string: "codex://threads/\(threadId)") else { return }
+        guard ThreadID.isValid(threadId),
+              let url = URL(string: "codex://threads/\(threadId)") else { return }
         NSWorkspace.shared.open(url)
         appendLog("已在 Codex 中打开对话 \(threadId)", "Opened chat \(threadId) in Codex")
     }
@@ -481,10 +558,8 @@ final class AppModel: ObservableObject {
     /// 辅助功能未授权时的通知（不自动弹系统设置，避免反复打扰）
     func notifyNeedAccessibility() {
         accessibilityAuthorized = AppleScriptAutomation.hasAccessibilityPermission()
-        let note = NSUserNotification()
-        note.title = "CodexReset"
-        note.informativeText = "辅助功能未授权，无法在 Codex 中输入「继续」。请点面板「授权辅助功能」勾选本 App（若勾选过仍提示，请重新勾选一次）。"
-        NSUserNotificationCenter.default.deliver(note)
+        notify(title: "CodexReset",
+               body: "辅助功能未授权，无法在 Codex 中输入「继续」。请点面板「授权辅助功能」勾选本 App（若勾选过仍提示，请重新勾选一次）。")
     }
 
     /// 手动打开系统设置引导授权，并轮询检测；一旦授权完成自动重启本 App
@@ -512,7 +587,7 @@ final class AppModel: ObservableObject {
     /// 授权完成：清理子进程并用 launchctl 重启（由 LaunchAgent 管理）
     private func restartAfterAuthorization() {
         appendLog("检测到辅助功能已授权，自动重启生效…", "Accessibility granted detected; restarting to apply…")
-        manager.stopOwnServer()
+        shutdownConnections()
         let uid = getuid()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -536,11 +611,12 @@ final class AppModel: ObservableObject {
         if logLines.count > 100 { logLines.removeFirst(logLines.count - 100) }
     }
 
+    /// 通过 osascript 发通知，标题/正文走 argv，不拼接进 AppleScript 源码，
+    /// 避免对话标题里的引号或反斜杠变成可执行脚本。
     private func notify(title: String, body: String) {
-        let escapedTitle = title.replacingOccurrences(of: "\"", with: "\\\"")
-        let escapedBody = body.replacingOccurrences(of: "\"", with: "\\\"")
         _ = try? AppleScriptAutomation.runAppleScript(
-            #"display notification "\#(escapedBody)" with title "\#(escapedTitle)""#
+            "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+            arguments: [title, body]
         )
     }
 

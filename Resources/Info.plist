@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.0.1</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSApplicationCategoryType</key>
@@ -31,7 +31,7 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>用于自动控制 Codex 桌面 app 继续对话（GUI 自动化回退通道）</string>
+    <string>仅在本地 app-server 通道失败时，用于控制 Codex 桌面 app 发送继续指令（可选 GUI 兜底通道）</string>
     <key>NSHumanReadableCopyright</key>
     <string>CodexReset</string>
 </dict>

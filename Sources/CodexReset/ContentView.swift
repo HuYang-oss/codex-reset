@@ -143,10 +143,11 @@ struct ContentView: View {
     private var footer: some View {
         HStack(spacing: 8) {
             if model.accessibilityAuthorized {
-                Label(L("辅助功能已授权", "Accessibility granted"), systemImage: "checkmark.circle.fill")
+                Label(L("辅助功能已授权（GUI 兜底可用）", "Accessibility granted (GUI fallback)"),
+                      systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
             } else {
-                Label(L("辅助功能未授权", "Accessibility not granted"),
+                Label(L("辅助功能未授权（仅 GUI 兜底需要）", "Accessibility not granted (GUI fallback only)"),
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                 Button(L("授权", "Grant")) {

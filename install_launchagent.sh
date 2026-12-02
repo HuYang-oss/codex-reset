@@ -19,15 +19,28 @@ if [ ! -x "$APP_PATH" ]; then
 fi
 
 LA="$HOME/Library/LaunchAgents/$BUNDLE_ID.plist"
-mkdir -p "$HOME/Library/LaunchAgents"
+LOG_DIR="$HOME/Library/Logs"
+LOG_PATH="$LOG_DIR/CodexReset.log"
+mkdir -p "$HOME/Library/LaunchAgents" "$LOG_DIR"
+# 日志可能含对话 ID/标题，放在用户 Library 下并限制为本人可读。
+touch "$LOG_PATH"
+chmod 600 "$LOG_PATH"
 
-# 生成 LaunchAgent（替换 app 路径）
-sed "s|__APP_PATH__|$APP_PATH|g" Resources/launchd.plist > "$LA"
+# 已有配置先备份，避免覆盖用户手工修改。
+if [ -f "$LA" ]; then
+    cp "$LA" "$LA.bak.$(date +%Y%m%d%H%M%S)"
+fi
+
+# 生成 LaunchAgent（替换 app 与日志路径）
+sed -e "s|__APP_PATH__|$APP_PATH|g" \
+    -e "s|__LOG_PATH__|$LOG_PATH|g" \
+    Resources/launchd.plist > "$LA"
 
 # 先卸载旧注册再注册
 launchctl bootout "gui/$(id -u)" "$LA" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$LA"
 
 echo "==> 已安装 LaunchAgent：$LA"
+echo "==> 日志：$LOG_PATH"
 echo "==> 已启动（登录时也会自动启动）"
 echo "    卸载：./uninstall.sh"

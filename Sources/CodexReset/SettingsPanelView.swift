@@ -100,24 +100,11 @@ struct SettingsPanelView: View {
             Divider()
                 .overlay(Color.black.opacity(0.05))
 
-            // remote_control
-            VStack(alignment: .leading, spacing: 3) {
-                Toggle(isOn: Binding(
-                    get: { model.remoteControlEnabled },
-                    set: { model.setRemoteControl($0) }
-                )) {
-                    Text("remote_control")
-                        .font(.caption)
-                        .fontWeight(.medium)
-                }
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                Text(L("通过 Codex 本地协议继续对话：重启 Codex 后生效，无需辅助功能授权",
-                       "Continues chats via Codex's local protocol: takes effect after Codex restarts, no accessibility permission needed."))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Text(L("CodexReset 只读取本地状态库，不会修改 ~/.codex/config.toml。继续对话通过本机 app-server 完成。",
+                   "CodexReset only reads local state and never modifies ~/.codex/config.toml. Continuations go through the local app-server."))
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .background(

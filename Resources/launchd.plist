@@ -15,8 +15,10 @@
     <key>ProcessType</key>
     <string>Interactive</string>
     <key>StandardOutPath</key>
-    <string>/tmp/CodexReset.log</string>
+    <string>__LOG_PATH__</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/CodexReset.log</string>
+    <string>__LOG_PATH__</string>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
 </dict>
 </plist>

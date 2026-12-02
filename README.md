@@ -56,14 +56,18 @@ several agents/projects at once, that's a lot of babysitting.
 
 ### How auto-resume works
 
-Two channels, most reliable first:
+Most reliable first:
 
-1. **Local app-server (preferred)** — talks to Codex's bundled local
-   app-server (`remote_control` or a spawned private instance) and starts a new
-   turn with your command. No accessibility permissions needed.
-2. **GUI fallback** — if the desktop app holds the current conversation, it
+1. **Local app-server (preferred)** — CodexReset discovers a Codex CLI
+   (`CODEX_CLI_PATH`, `~/.local/bin/codex`, the ChatGPT.app bundle, Homebrew,
+   npm, or PATH) and starts a private app-server instance sharing the same
+   `CODEX_HOME`. It never kills app-server processes owned by Codex or other
+   agents.
+2. **Legacy control socket** — if an older Codex build exposes
+   `~/.codex/app-server-control/app-server-control.sock`, CodexReset reuses it.
+3. **GUI fallback** — if the local protocol cannot take the thread, it
    deep-links into Codex, focuses the input box, pastes your command and sends
-   it with **⌘Enter** (requires **Accessibility** permission).
+   it with **⌘Enter** (requires **Accessibility** permission, optional).
 
 ## Requirements
 
@@ -89,15 +93,20 @@ swift build -c release
 ./install_launchagent.sh   # (optional) auto-start at login via LaunchAgent
 ```
 
+`make_app.sh` automatically uses the macOS 26.5 Command Line Tools SDK when it
+is present. The newer CLT 27.2 SDK does not ship the SwiftUI macro plugin, so
+`@State`/`@AppStorage` would fail to compile; set `CODEXRESET_SDK` to override
+the SDK explicitly.
+
 Then click the menu-bar icon to open the panel. Optionally:
 
 - Give **CodexReset** Accessibility permission (System Settings →
   Privacy & Security → Accessibility) so the GUI fallback channel can type into
-  Codex. The panel shows a live "Accessibility" status so you know when it's
-  granted.
-- Enable **remote_control** (toggle in the panel, then restart the Codex app)
-  to use the official local protocol channel — no accessibility permission
-  needed, and it survives re-signing.
+  Codex. This is optional: the local app-server channel does not need it. The
+  panel shows a live "Accessibility" status so you know when it's granted.
+- Use `./install_launchagent.sh` to start the app at login without a terminal.
+  Its log is written to `~/Library/Logs/CodexReset.log` with user-only
+  permissions.
 
 ### CLI only
 
@@ -122,17 +131,21 @@ The setting does not change system-wide macOS sleep preferences; it uses a tempo
 | Setting | Where |
 |---|---|
 | Auto-resume on/off | panel toggle `用量恢复后自动继续` |
-| Prevent idle sleep while selected tasks are pending/running | Settings gear → `等待恢复时防止睡眠` (off by default) |
+| Prevent idle sleep while selected tasks wait/run | Settings gear → `等待恢复时防止睡眠` (off by default) |
 | Command sent | panel `指令` field (default `继续`) |
 | Which conversations | checkbox list in the panel |
-| `remote_control` | panel toggle (writes `config.toml`) |
+| Codex CLI path | `CODEX_CLI_PATH` env var; otherwise auto-discovered |
 | `CODEX_HOME` | env var overrides `~/.codex` (advanced) |
+
+CodexReset never writes `~/.codex/config.toml`.
 
 ## Privacy
 
 - CodexReset reads only **local** files (`~/.codex` state and history
-  databases, read-only) and talks to Codex's local app-server over a local
-  socket.
+  databases, opened with `SQLITE_OPEN_READONLY` + `PRAGMA query_only`) and talks
+  to Codex's local app-server over loopback or a Unix socket.
+- It does not read `auth.json`, does not write `config.toml`, and never kills
+  app-server processes by command-line pattern.
 - No data leaves your machine. No account, no telemetry.
 
 ## Building the .app icon
@@ -147,6 +160,26 @@ PRs and issues are welcome. This project was reverse-engineered from local
 behavior and may break when Codex updates — please open an issue with the
 error and version. Use at your own risk; automated "继续" will consume usage in
 the normal way within your plan.
+
+## Local adaptation notes (2026-12-03)
+
+This local branch keeps the Chinese UI and integrates the verified parts of
+upstream PRs #3 and #4:
+
+- PR #3: latest-turn-only pause detection, per-failed-turn deduplication
+  persisted across restarts, selected-chat persistence, opt-in idle-sleep
+  prevention, and regression tests.
+- PR #4: removed the startup `pkill -f "app-server --listen"` that could kill
+  Codex or other agents' servers; cleanup is now limited to the child process
+  owned by this manager.
+- Additional local fixes: launchd-safe Codex CLI discovery (including
+  `~/.local/bin/codex` and the ChatGPT.app bundle), read-only SQLite access,
+  bounded reconnect/backoff, request timeouts, WebSocket handshake validation,
+  `SO_NOSIGPIPE`, AppleScript argument passing, and private log location.
+- PR #5 was reviewed but not merged: its English-only UI and forced dark theme
+  conflict with the requirement to preserve the Simplified Chinese interface
+  and native macOS appearance; its reliability changes are already covered by
+  #3/#4.
 
 ## License
 
