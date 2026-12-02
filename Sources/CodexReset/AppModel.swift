@@ -278,7 +278,11 @@ final class AppModel: ObservableObject {
         )
         _ = screenLockMonitor.isLocked
         refreshPausedThreads()
-        refreshAllThreads()
+        // 全部对话只在有已选任务（菜单栏需要标题）或面板打开时读取；
+        // 没有任务时不再启动即扫描全部历史。
+        if !selectedThreadIds.isEmpty {
+            refreshAllThreads()
+        }
         Task { await connectAndBegin() }
     }
 
