@@ -3,6 +3,14 @@ import AppKit
 // 全局持有 AppModel，供信号处理器做退出清理
 var globalModel: AppModel?
 
+/// 菜单栏 app 没有 Dock 图标；Cmd+Q / 注销 / 系统终止时也要关掉
+/// 本 App 自己启动的 stdio app-server，避免留下孤儿进程。
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        globalModel?.prepareForTermination()
+    }
+}
+
 // 优雅退出：先停掉自起的 app-server 子进程
 signal(SIGTERM) { _ in
     Task { @MainActor in
@@ -45,6 +53,8 @@ if CommandLine.arguments.contains("--query") {
 // 顶层代码运行在主线程，用 assumeIsolated 满足 Swift 6 的 MainActor 隔离检查。
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+let appDelegate = AppDelegate()
+app.delegate = appDelegate
 
 MainActor.assumeIsolated {
     let model = AppModel()

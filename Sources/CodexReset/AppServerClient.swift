@@ -14,7 +14,7 @@ struct JSONRPCError: Swift.Error, CustomStringConvertible {
     }
 }
 
-/// 基于 WebSocket 的 Codex app-server JSON-RPC 客户端。
+/// Codex app-server JSON-RPC 客户端（传输由 AppServerTransport 提供）。
 /// 消息为 JSON-RPC 2.0，但不带 "jsonrpc" 字段；先 initialize 再 initialized。
 final class AppServerClient {
     enum ClientError: Swift.Error, CustomStringConvertible {
@@ -31,7 +31,7 @@ final class AppServerClient {
         }
     }
 
-    private let ws: WebSocketClient
+    private let transport: AppServerTransport
     private var nextId = 1
     private var pending: [Int: CheckedContinuation<[String: Any], Swift.Error>] = [:]
     private var timeoutWorkItems: [Int: DispatchWorkItem] = [:]
@@ -40,19 +40,19 @@ final class AppServerClient {
     /// 收到的服务端通知回调 (method, params)
     var onNotification: ((String, [String: Any]) -> Void)?
 
-    init(ws: WebSocketClient) {
-        self.ws = ws
-        ws.onText = { [weak self] text in self?.handle(text) }
-        ws.onClose = { [weak self] _ in self?.failAllPending(ClientError.closed) }
+    init(transport: AppServerTransport) {
+        self.transport = transport
+        transport.onText = { [weak self] text in self?.handle(text) }
+        transport.onClose = { [weak self] _ in self?.failAllPending(ClientError.closed) }
     }
 
-    /// 建立 WebSocket 连接并完成握手
+    /// 启动传输（stdio：拉起并持有子进程）
     func connect() throws {
-        try ws.connect()
+        try transport.start()
     }
 
     func close() {
-        ws.close()
+        transport.close()
         failAllPending(ClientError.closed)
     }
 
@@ -63,6 +63,52 @@ final class AppServerClient {
             "capabilities": ["experimentalApi": true]
         ])
         try notify("initialized", params: [:])
+    }
+
+    // MARK: - Goal
+
+    struct GoalPayload: Decodable {
+        let threadId: String
+        let objective: String?
+        let status: String
+        let tokenBudget: Int?
+        let tokensUsed: Int
+        let timeUsedSeconds: Int
+        let createdAt: Int
+        let updatedAt: Int
+    }
+
+    struct GoalGetResult: Decodable {
+        let goal: GoalPayload?
+    }
+
+    struct GoalSetResult: Decodable {
+        let goal: GoalPayload
+    }
+
+    func goal(threadId: String) async throws -> GoalPayload? {
+        let result = try await requestDecoded(
+            "thread/goal/get",
+            params: ["threadId": threadId],
+            as: GoalGetResult.self
+        )
+        return result.goal
+    }
+
+    /// 只用于额度恢复后把 usageLimited 的 Goal 恢复为 active。
+    /// 不修改 objective、token budget，也不使用 reset credits。
+    func activateGoal(threadId: String) async throws -> GoalPayload {
+        let result = try await requestDecoded(
+            "thread/goal/set",
+            params: [
+                "threadId": threadId,
+                "status": "active",
+                "origin": "automatic"
+            ],
+            as: GoalSetResult.self,
+            timeout: 30
+        )
+        return result.goal
     }
 
     /// 发送请求并等待响应。超时会清理 continuation，避免轮询永久挂起。
@@ -99,7 +145,7 @@ final class AppServerClient {
 
             do {
                 let text = try Self.jsonText(body)
-                try ws.sendText(text)
+                try transport.send(text)
                 #if DEBUG
                 FileHandle.standardError.write("[RPC-SENT] \(method) id=\(id)\n".data(using: .utf8)!)
                 #endif
@@ -127,7 +173,7 @@ final class AppServerClient {
     func notify(_ method: String, params: [String: Any]) throws {
         var body: [String: Any] = ["method": method]
         if !params.isEmpty { body["params"] = params }
-        try ws.sendText(try Self.jsonText(body))
+        try transport.send(try Self.jsonText(body))
     }
 
     // MARK: - 内部

@@ -2,28 +2,92 @@ import Foundation
 import AppKit
 import ApplicationServices
 
-/// GUI 自动化回退（Path B）：先用深链打开 Codex 对应对话，再粘贴「继续」并回车。
-/// 依赖辅助功能权限（System Events）。
+/// Goal 处理结果。
+enum GoalOutcome: Equatable {
+    case notNeeded
+    case activated
+    case failed(String)
+}
+
+/// 一次恢复事务的结果。只有 confirmed / deliveredTurnFailed 表示消息确实已提交。
+struct ResumeOutcome: Equatable {
+    enum Kind: Equatable {
+        case confirmed
+        case deliveredTurnFailed
+        case notSent
+        case deferredLocked
+        case deferredBusy
+        case uncertain
+        case needsHuman
+    }
+
+    let kind: Kind
+    let turnId: String?
+    let detail: String
+    let goal: GoalOutcome
+
+    var didSubmit: Bool { kind == .confirmed || kind == .deliveredTurnFailed }
+}
+
+/// GUI 自动化回退（最后手段）：深链打开目标对话，验证窗口标题，
+/// 再通过辅助功能点击输入框、粘贴指令并回车。成功与否由本地回执确认。
 struct AppleScriptAutomation {
-    static func sendContinue(threadId: String, command: String) throws {
+    static func sendContinue(threadId: String,
+                             command: String,
+                             expectedTitle: String,
+                             desktopApp: CodexRuntime.DesktopApp) throws {
         guard ThreadID.isValid(threadId),
-              let url = URL(string: "codex://threads/\(threadId)") else {
-            throw JSONRPCError(code: -1, message: "无效的线程 ID", data: nil)
+              let scheme = desktopApp.urlScheme,
+              let url = URL(string: "\(scheme)://threads/\(threadId)") else {
+            throw JSONRPCError(code: -1, message: "无效的线程 ID 或 deep link", data: nil)
         }
-        // 1) 深链打开/切换到对应对话，并等待界面加载（大对话可能需要一点时间）
-        NSWorkspace.shared.open(url)
+        guard !ScreenLockMonitor.isSessionLocked() else {
+            throw JSONRPCError(code: -1, message: "屏幕已锁定，未执行 GUI 输入", data: nil)
+        }
+        guard hasAccessibilityPermission() else {
+            throw JSONRPCError(code: -1, message: "辅助功能未授权", data: nil)
+        }
+        guard !expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw JSONRPCError(code: -1, message: "目标对话标题为空", data: nil)
+        }
+        guard NSWorkspace.shared.open(url) else {
+            throw JSONRPCError(code: -1, message: "无法打开目标对话", data: nil)
+        }
         Thread.sleep(forTimeInterval: 3.0)
-        // 2) 激活 Codex（进程名为 ChatGPT）→ 点击输入框确保焦点 → 粘贴「继续」→ Cmd+Enter 发送
-        //    关键：必须先点击输入框，否则 keystroke v 会粘贴到当前焦点（可能是对话列表）而静默失效。
-        //    指令通过 argv 传入，不拼接进 AppleScript 源码，避免标题/指令中的特殊字符注入脚本。
+
+        // 剪贴板只在本事务内使用，结束后恢复用户原内容。
+        let pasteboard = NSPasteboard.general
+        let savedItems: [[(NSPasteboard.PasteboardType, Data)]] = pasteboard.pasteboardItems?.map { item in
+            item.types.compactMap { type in
+                item.data(forType: type).map { (type, $0) }
+            }
+        } ?? []
+        defer {
+            pasteboard.clearContents()
+            let items = savedItems.map { contents -> NSPasteboardItem in
+                let item = NSPasteboardItem()
+                for (type, data) in contents { item.setData(data, forType: type) }
+                return item
+            }
+            if !items.isEmpty { pasteboard.writeObjects(items) }
+        }
+        pasteboard.clearContents()
+        pasteboard.setString(command, forType: .string)
+
+        // 指令走剪贴板；标题走 argv，二者都不拼接进 AppleScript 源码。
+        // 在输入前再次校验前台窗口标题，避免用户切走后把指令发到别的对话。
+        let normalizedTitle = ChatTitleIdentity.normalized(expectedTitle)
         let script = """
         on run argv
-            set the clipboard to (item 1 of argv)
-            tell application id "com.openai.codex" to activate
+            set expectedTitle to item 1 of argv
+            tell application id "\(desktopApp.bundleIdentifier)" to activate
             delay 2.0
             tell application "System Events"
-                tell process "ChatGPT"
+                tell process "\(desktopApp.processName)"
                     set frontmost to true
+                    delay 0.3
+                    set currentTitle to name of front window
+                    if currentTitle does not contain expectedTitle then error "目标对话标题不匹配，已取消输入"
                     try
                         set win to front window
                         set p to position of win
@@ -40,11 +104,11 @@ struct AppleScriptAutomation {
             end tell
         end run
         """
-        try runAppleScript(script, arguments: [command])
+        try runAppleScript(script, arguments: [normalizedTitle])
     }
 
-    static func activateApp() throws {
-        try runAppleScript(#"tell application id "com.openai.codex" to activate"#)
+    static func activateApp(bundleIdentifier: String) throws {
+        try runAppleScript(#"tell application id "\#(bundleIdentifier)" to activate"#)
     }
 
     /// 检测辅助功能权限
@@ -79,136 +143,331 @@ struct AppleScriptAutomation {
 }
 
 /// 自动继续引擎：
-/// - Path A（首选）：连接本机 app-server，thread/resume + turn/start("继续")
-/// - Path A 失效（无 socket / active writer / 未初始化）：回退 Path B（AppleScript GUI 自动化，可选）
+/// - 优先用本 App 独占的 stdio app-server（thread/goal/set + thread/resume + turn/start）
+/// - 只有 app-server 明确「未提交」且目标对话空闲、未锁屏、辅助功能已授权时才走 GUI
+/// - app-server 结果不确定时立即停止，绝不转 GUI 补发
 final class AutoContinueEngine {
     let codexHome: String
-    /// 已处理过的线程，避免重复继续
-    private let handledFailures = HandledFailures()
+    private let reader: SQLiteReader
+    private let goals: GoalReader
 
     var onLog: ((String, String) -> Void)?
-    /// 需要用户在系统设置授权辅助功能时的回调（不自动弹设置，由 UI 引导）
     var onNeedAccessibility: (() -> Void)?
-    /// 最近一次继续失败的原因
     private(set) var lastFailureReason: String?
 
     init(codexHome: String) {
         self.codexHome = codexHome
+        self.reader = SQLiteReader(codexHome: codexHome)
+        self.goals = GoalReader(codexHome: codexHome)
     }
 
-    func alreadyHandled(_ threadId: String, failedTurnId: String?) -> Bool {
-        handledFailures.contains(threadId: threadId, failedTurnId: failedTurnId)
-    }
-
-    /// 继续指定线程。返回是否成功。
-    /// - Parameters:
-    ///   - client: 当前已连接的 app-server 客户端（可能是桌面 control 或独立实例）
-    ///   - threadId: 目标线程
-    ///   - command: 注入的指令（默认「继续」）
-    ///   - fallbackToGUI: 是否允许回退 GUI 自动化
-    func continueThread(client: AppServerClient?, threadId: String, failedTurnId: String? = nil, command: String, fallbackToGUI: Bool) async -> Bool {
-        var lastError = "无可用连接"
+    func continueThread(client: AppServerClient?,
+                        threadId: String,
+                        failedTurnId: String?,
+                        command: String,
+                        fallbackToGUI: Bool) async -> ResumeOutcome {
         lastFailureReason = nil
-
         guard ThreadID.isValid(threadId) else {
-            lastFailureReason = "无效的线程 ID"
-            onLog?("继续失败：无效的线程 ID", "Continue failed: invalid thread ID")
-            return false
+            return finish(.init(kind: .needsHuman, turnId: nil,
+                                detail: "无效的线程 ID", goal: .notNeeded))
         }
 
-        // Path A1: 使用当前 app-server 客户端（优先桌面 control socket）
-        if let client {
-            if await tryContinueViaAppServer(client: client, threadId: threadId, command: command) {
-                handledFailures.record(threadId: threadId, failedTurnId: failedTurnId)
-                return true
-            } else {
-                lastError = "app-server 通道失败"
-            }
-        }
-
-        // Path A2: 尝试连接桌面 control socket（可能上次未连上）
-        let manager = AppServerManager(codexHome: codexHome)
-        if let desktopClient = try? manager.connectToDesktopControl() {
-            do {
-                try await desktopClient.initialize()
-                if await tryContinueViaAppServer(client: desktopClient, threadId: threadId, command: command) {
-                    handledFailures.record(threadId: threadId, failedTurnId: failedTurnId)
-                    return true
-                }
-                desktopClient.close()
-                lastError = "桌面 app-server 通道失败"
-            } catch {
-                desktopClient.close()
-                lastError = "桌面 app-server 初始化失败: \(error)"
-            }
-        }
-
-        // Path B: GUI 自动化回退
-        if fallbackToGUI {
-            if AppleScriptAutomation.hasAccessibilityPermission() {
-                do {
-                    try AppleScriptAutomation.sendContinue(threadId: threadId, command: command)
-                    onLog?("已通过 GUI 自动化发送「\(command)」（深链打开对话并粘贴）",
-                           "Sent \"\(command)\" via GUI automation (deep-linked into the chat and pasted)")
-                    handledFailures.record(threadId: threadId, failedTurnId: failedTurnId)
-                    return true
-                } catch {
-                    lastError = "GUI 自动化失败: \(error)"
-                }
-            } else {
-                // 当前 Codex 版本已移除 remote_control 开关，app-server 通道若失败，
-                // GUI 兜底是唯一还能把指令送进已打开对话的方式。
-                lastError = "辅助功能未授权，无法在 Codex 中输入。请在面板「辅助功能」状态点「授权」勾选本 App（若勾选过仍提示，请重新勾选一次）。本地 app-server 通道已失败。"
-                onNeedAccessibility?()
-            }
-        }
-
-        lastFailureReason = lastError
-        if let err = lastAttemptError {
-            lastFailureReason = "\(lastError)（\(err)）"
-        }
-        onLog?("继续失败：\(lastFailureReason ?? lastError)", "Continue failed: \(lastFailureReason ?? lastError)")
-        return false
-    }
-
-    private func tryContinueViaAppServer(client: AppServerClient, threadId: String, command: String) async -> Bool {
-        guard ThreadID.isValid(threadId) else { return false }
+        // 1) Goal 状态：只自动恢复 usage_limited。
+        let goalRecord: GoalRecord?
         do {
-            // 1) resume 加载线程
-            _ = try await client.request("thread/resume", params: ["threadId": threadId], timeout: 60)
-            onLog?("已 resume 线程 \(threadId)", "Resumed thread \(threadId)")
-            // 2) 开启新轮次
-            let result = try await client.requestDecoded("turn/start", params: [
-                "threadId": threadId,
-                "input": [["type": "text", "text": command]]
-            ], as: TurnStartResult.self, timeout: 60)
-            onLog?("turn/start 成功，turn 状态: \(result.turn.status)",
-                   "turn/start succeeded, turn status: \(result.turn.status)")
-            // 3) 后台监控 turn 完成，完成后释放线程写锁（否则 Codex 桌面 app 无法打开该对话）
-            let turnId = result.turn.id
-            Task {
-                await Self.waitTurnCompletion(client: client, threadId: threadId, turnId: turnId)
-                _ = try? await client.request("thread/unsubscribe", params: ["threadId": threadId])
-                onLog?("线程 \(threadId) 的 turn 已结束，已释放线程（Codex 可重新打开该对话）",
-                       "Turn ended for thread \(threadId); thread released (Codex can reopen it)")
-            }
-            return true
+            goalRecord = try goals.read(threadId: threadId)
         } catch {
-            // 降噪：A 通道失败是预期（如 active writer），不输出「失败」日志，
-            // 由 continueThread 记录 lastError；若 B 兜底成功则整体视为成功
-            lastAttemptError = error
-            // 失败时释放可能残留的 writer 锁
-            _ = try? await client.request("thread/unsubscribe", params: ["threadId": threadId])
+            return finish(.init(kind: .needsHuman, turnId: nil,
+                                detail: "无法读取 Goal 状态，已停止自动恢复: \(error)",
+                                goal: .notNeeded))
+        }
+        var needsGoalActivation = false
+        if let goalRecord {
+            switch goalRecord.status {
+            case .usageLimited:
+                needsGoalActivation = true
+            case .active:
+                break
+            case .paused, .blocked, .budgetLimited, .complete:
+                return finish(.init(kind: .needsHuman, turnId: nil,
+                                    detail: "Goal 状态为 \(goalRecord.status.rawValue)，不自动恢复",
+                                    goal: .notNeeded))
+            }
+        }
+
+        // 2) 对话正在执行时不碰它。
+        if let latest = reader.latestTurn(threadId: threadId), Self.isActive(latest.status) {
+            return finish(.init(kind: .deferredBusy, turnId: nil,
+                                detail: "对话仍有正在执行的轮次", goal: .notNeeded))
+        }
+
+        var goalOutcome: GoalOutcome = .notNeeded
+        var appServerBlock: (kind: ResumeOutcome.Kind, detail: String)?
+
+        // 3) 官方 app-server 通道。
+        if let client {
+            if needsGoalActivation {
+                do {
+                    let activated = try await client.activateGoal(threadId: threadId)
+                    goalOutcome = activated.status.lowercased() == "active"
+                        ? .activated
+                        : .failed("Goal 激活后状态为 \(activated.status)")
+                } catch {
+                    goalOutcome = .failed("Goal 激活失败: \(error)")
+                }
+            }
+
+            var resumed = false
+            do {
+                _ = try await client.request("thread/resume", params: ["threadId": threadId], timeout: 60)
+                resumed = true
+            } catch {
+                switch classify(error) {
+                case .activeWriter:
+                    appServerBlock = (.notSent, "app-server 报告目标对话写入锁被占用")
+                case .transport:
+                    appServerBlock = (.notSent, "app-server 连接异常: \(error)")
+                case .auth:
+                    return finish(.init(kind: .needsHuman, turnId: nil,
+                                        detail: "Codex 登录/权限异常: \(error)", goal: goalOutcome))
+                case .quota, .rpc, .unknown:
+                    appServerBlock = (.notSent, "thread/resume 失败: \(error)")
+                }
+            }
+
+            if resumed {
+                do {
+                    let result = try await client.requestDecoded("turn/start", params: [
+                        "threadId": threadId,
+                        "input": [["type": "text", "text": command]]
+                    ], as: TurnStartResult.self, timeout: 60)
+                    let status = result.turn.status.lowercased()
+                    let errorText = result.turn.error?.message ?? result.turn.error?.codexErrorInfo
+                    if status == "failed" || status == "interrupted" {
+                        let finalGoal = await refreshGoal(
+                            client: client, threadId: threadId,
+                            needed: needsGoalActivation, current: goalOutcome
+                        )
+                        return finish(.init(
+                            kind: .deliveredTurnFailed,
+                            turnId: result.turn.id,
+                            detail: "消息已提交，但 turn \(result.turn.id) 状态为 \(status)" +
+                                (errorText.map { ": \($0)" } ?? ""),
+                            goal: finalGoal
+                        ))
+                    }
+                    let finalGoal = await refreshGoal(
+                        client: client, threadId: threadId,
+                        needed: needsGoalActivation, current: goalOutcome
+                    )
+                    monitorTurnCompletion(client: client, threadId: threadId, turnId: result.turn.id)
+                    return finish(.init(
+                        kind: .confirmed,
+                        turnId: result.turn.id,
+                        detail: "turn/start 已确认（\(result.turn.status)）",
+                        goal: finalGoal
+                    ))
+                } catch {
+                    switch classify(error) {
+                    case .activeWriter:
+                        appServerBlock = (.notSent, "app-server 报告目标对话写入锁被占用")
+                    case .quota:
+                        return finish(.init(kind: .notSent, turnId: nil,
+                                            detail: "app-server 仍报告额度不足", goal: goalOutcome))
+                    case .auth:
+                        return finish(.init(kind: .needsHuman, turnId: nil,
+                                            detail: "Codex 登录/权限异常: \(error)", goal: goalOutcome))
+                    case .transport:
+                        return finish(.init(kind: .uncertain, turnId: nil,
+                                            detail: "turn/start 结果未知（连接超时/断开），不会自动重发: \(error)",
+                                            goal: goalOutcome))
+                    case .rpc, .unknown:
+                        return finish(.init(kind: .needsHuman, turnId: nil,
+                                            detail: "turn/start 被拒绝: \(error)", goal: goalOutcome))
+                    }
+                }
+            }
+        } else {
+            appServerBlock = (.notSent, "本地 app-server 未连接")
+        }
+
+        // 4) GUI 兜底：只在 app-server 明确未提交时使用。
+        guard let block = appServerBlock else {
+            return finish(.init(kind: .notSent, turnId: nil,
+                                detail: "app-server 未返回可用结果", goal: goalOutcome))
+        }
+        guard fallbackToGUI else {
+            return finish(.init(kind: block.kind, turnId: nil,
+                                detail: block.detail, goal: goalOutcome))
+        }
+        if needsGoalActivation, goalOutcome != .activated {
+            return finish(.init(kind: .notSent, turnId: nil,
+                                detail: "Goal 需要本地协议激活，当前不可用；未发送 GUI 消息",
+                                goal: goalOutcome))
+        }
+        if case .failed(let reason) = goalOutcome {
+            return finish(.init(kind: .needsHuman, turnId: nil,
+                                detail: "Goal 恢复失败，未发送 GUI 消息: \(reason)",
+                                goal: goalOutcome))
+        }
+        if ScreenLockMonitor.isSessionLocked() {
+            return finish(.init(kind: .deferredLocked, turnId: nil,
+                                detail: "屏幕已锁定，GUI 兜底延后", goal: goalOutcome))
+        }
+        guard AppleScriptAutomation.hasAccessibilityPermission() else {
+            onNeedAccessibility?()
+            return finish(.init(kind: .notSent, turnId: nil,
+                                detail: "辅助功能未授权，无法执行 GUI 兜底", goal: goalOutcome))
+        }
+        guard let desktopApp = CodexRuntime.discoverDesktopApp() else {
+            return finish(.init(kind: .notSent, turnId: nil,
+                                detail: "未找到 ChatGPT/Codex 桌面 app", goal: goalOutcome))
+        }
+        guard let title = uniqueTitle(threadId: threadId) else {
+            return finish(.init(kind: .needsHuman, turnId: nil,
+                                detail: "目标对话标题缺失或重名，拒绝 GUI 输入", goal: goalOutcome))
+        }
+        if let latest = reader.latestTurn(threadId: threadId), Self.isActive(latest.status) {
+            return finish(.init(kind: .deferredBusy, turnId: nil,
+                                detail: "GUI 兜底前发现对话开始执行", goal: goalOutcome))
+        }
+
+        let receipt = DeliveryReceipt(codexHome: codexHome)
+        let baseline: DeliveryBaseline
+        do {
+            baseline = try receipt.capture(threadId: threadId)
+        } catch {
+            return finish(.init(kind: .notSent, turnId: nil,
+                                detail: "无法建立发送回执基线，拒绝盲发: \(error)", goal: goalOutcome))
+        }
+        do {
+            try AppleScriptAutomation.sendContinue(
+                threadId: threadId, command: command,
+                expectedTitle: title, desktopApp: desktopApp
+            )
+            onLog?("已通过 GUI 兜底发送「\(command)」，等待本地回执确认",
+                   "Sent \"\(command)\" through GUI fallback; waiting for a local receipt")
+        } catch {
+            return finish(.init(kind: .notSent, turnId: nil,
+                                detail: "GUI 发送失败: \(error)", goal: goalOutcome))
+        }
+
+        for _ in 0..<30 {
+            if let received = try? receipt.received(threadId: threadId, command: command, after: baseline),
+               received {
+                let turnId = reader.latestTurn(threadId: threadId)?.turnId
+                let finalGoal = await refreshGoal(
+                    client: client, threadId: threadId,
+                    needed: needsGoalActivation, current: goalOutcome
+                )
+                return finish(.init(kind: .confirmed, turnId: turnId,
+                                    detail: "GUI 发送回执已确认", goal: finalGoal))
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        return finish(.init(kind: .uncertain, turnId: nil,
+                            detail: "GUI 发送后 15 秒内未确认回执，已停止自动重试",
+                            goal: goalOutcome))
+    }
+
+    // MARK: - 辅助
+
+    private enum FailureClass {
+        case activeWriter
+        case quota
+        case auth
+        case transport
+        case rpc
+        case unknown
+    }
+
+    private func classify(_ error: Error) -> FailureClass {
+        if let rpc = error as? JSONRPCError {
+            let message = rpc.message.lowercased()
+            if message.contains("active writer") || message.contains("write lock") ||
+                message.contains("locked by") || message.contains("正在写入") {
+                return .activeWriter
+            }
+            if message.contains("usage limit") || message.contains("rate limit") ||
+                message.contains("ratelimit") || message.contains("usage_limit") {
+                return .quota
+            }
+            if message.contains("authentication") || message.contains("unauthorized") ||
+                message.contains("login") || message.contains("not logged in") {
+                return .auth
+            }
+            return .rpc
+        }
+        if error is AppServerClient.ClientError { return .transport }
+        if error is StdioTransport.TransportError { return .transport }
+        return .transport
+    }
+
+    private func finish(_ outcome: ResumeOutcome) -> ResumeOutcome {
+        if outcome.kind != .confirmed {
+            lastFailureReason = outcome.detail
+            onLog?("继续未完成：\(outcome.detail)", "Continue not completed: \(outcome.detail)")
+        }
+        return outcome
+    }
+
+    private func uniqueTitle(threadId: String) -> String? {
+        let all = reader.allThreads()
+        guard let target = all.first(where: { $0.threadId == threadId }) else { return nil }
+        let normalized = ChatTitleIdentity.normalized(target.title)
+        guard !normalized.isEmpty else { return nil }
+        let collisions = all.filter {
+            ChatTitleIdentity.normalized($0.title) == normalized
+        }
+        guard collisions.count == 1 else { return nil }
+        return target.title
+    }
+
+    private func refreshGoal(client: AppServerClient?,
+                             threadId: String,
+                             needed: Bool,
+                             current: GoalOutcome) async -> GoalOutcome {
+        guard needed else { return current }
+        if let client {
+            do {
+                if let goal = try await client.goal(threadId: threadId) {
+                    return goal.status.lowercased() == "active"
+                        ? .activated
+                        : .failed("Goal 状态为 \(goal.status)")
+                }
+            } catch { }
+        }
+        do {
+            if let record = try goals.read(threadId: threadId) {
+                return record.status == .active
+                    ? .activated
+                    : .failed("Goal 状态为 \(record.status.rawValue)")
+            }
+        } catch { }
+        return current
+    }
+
+    private static func isActive(_ status: String) -> Bool {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "inprogress", "in_progress", "running", "queued", "pending":
+            return true
+        default:
             return false
         }
     }
 
-    /// 最近一次 A 通道失败的具体原因（供排查；不直接打日志）
-    private var lastAttemptError: Error?
+    /// 后台监控 turn 完成，结束后释放线程写锁，避免桌面端无法打开对话。
+    private func monitorTurnCompletion(client: AppServerClient, threadId: String, turnId: String) {
+        Task { [weak self] in
+            await Self.waitTurnCompletion(client: client, threadId: threadId, turnId: turnId)
+            _ = try? await client.request("thread/unsubscribe", params: ["threadId": threadId])
+            self?.onLog?("线程 \(threadId) 的 turn 已结束，已释放线程",
+                         "Turn ended for thread \(threadId); thread released")
+        }
+    }
 
-    /// 轮询 turn 状态，直到非 inProgress/queued（completed/failed/interrupted）
     private static func waitTurnCompletion(client: AppServerClient, threadId: String, turnId: String) async {
-        let deadline = Date().addingTimeInterval(6 * 3600) // 最多 6 小时
+        let deadline = Date().addingTimeInterval(6 * 3600)
         while Date() < deadline {
             do {
                 let dict = try await client.request("thread/turns/list", params: ["threadId": threadId])
@@ -221,7 +480,7 @@ final class AutoContinueEngine {
             } catch {
                 return
             }
-            try? await Task.sleep(nanoseconds: 10_000_000_000) // 每 10 秒查一次
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
         }
     }
 }

@@ -17,10 +17,19 @@ struct CreditsSnapshot: Decodable {
     let balance: String?
 }
 
+/// 支出控制/个人限额快照
+struct SpendControlLimitSnapshot: Decodable {
+    let limit: String
+    let remainingPercent: Int
+    let resetsAt: Int
+    let used: String
+}
+
 /// 单个限额快照
 struct RateLimitSnapshot: Decodable {
     let limitId: String?
     let limitName: String?
+    let normalModelSlug: String?
     let primary: RateLimitWindow?
     let secondary: RateLimitWindow?
     let credits: CreditsSnapshot?
@@ -28,13 +37,76 @@ struct RateLimitSnapshot: Decodable {
     /// rate_limit_reached / workspace_owner_usage_limit_reached 等
     let rateLimitReachedType: String?
     let spendControlReached: Bool?
+    let individualLimit: SpendControlLimitSnapshot?
 }
 
 /// account/rateLimits/read 响应
 struct AccountRateLimits: Decodable {
     let rateLimits: RateLimitSnapshot
     let rateLimitsByLimitId: [String: RateLimitSnapshot]?
+    /// 后端权威许可。nil 表示不可用；不得仅凭百分比或 reset 时间推断恢复。
+    let ordinaryUsageAllowed: Bool?
 }
+
+/// 结构化额度判断。自动恢复必须使用 ordinaryUsageAllowed == true，
+/// 并且没有任一 bucket 报告耗尽。
+struct QuotaStatus {
+    let main: RateLimitSnapshot
+    let snapshots: [RateLimitSnapshot]
+    let ordinaryUsageAllowed: Bool?
+    let isLimited: Bool
+    let worstUsedPercent: Int
+    let remainingPercent: Int
+    let blockingResetAt: Int?
+
+    init(_ response: AccountRateLimits) {
+        self.main = response.rateLimits
+        var all: [RateLimitSnapshot] = [response.rateLimits]
+        if let byId = response.rateLimitsByLimitId {
+            for value in byId.values {
+                if !all.contains(where: { $0.limitId == value.limitId && $0.primary?.resetsAt == value.primary?.resetsAt }) {
+                    all.append(value)
+                }
+            }
+        }
+        self.snapshots = all
+        self.ordinaryUsageAllowed = response.ordinaryUsageAllowed
+
+        var worst = 0
+        var resets: [Int] = []
+        var limited = response.ordinaryUsageAllowed == false
+        for snapshot in all {
+            if let reached = snapshot.rateLimitReachedType, reached != "none" {
+                limited = true
+            }
+            if snapshot.spendControlReached == true { limited = true }
+            for window in [snapshot.primary, snapshot.secondary].compactMap({ $0 }) {
+                worst = max(worst, window.usedPercent)
+                if window.usedPercent >= 100 {
+                    limited = true
+                    if let reset = window.resetsAt { resets.append(reset) }
+                }
+            }
+            if let individual = snapshot.individualLimit {
+                worst = max(worst, 100 - individual.remainingPercent)
+                if individual.remainingPercent <= 0 {
+                    limited = true
+                    resets.append(individual.resetsAt)
+                }
+            }
+        }
+        self.isLimited = limited
+        self.worstUsedPercent = min(max(worst, 0), 100)
+        self.remainingPercent = 100 - self.worstUsedPercent
+        self.blockingResetAt = resets.max()
+    }
+
+    /// 唯一自动恢复许可：后端明确允许且没有耗尽信号。
+    var canAutoResume: Bool {
+        ordinaryUsageAllowed == true && !isLimited
+    }
+}
+
 
 // MARK: - 线程相关
 

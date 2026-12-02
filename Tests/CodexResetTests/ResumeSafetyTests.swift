@@ -12,13 +12,13 @@ struct ResumeSafetyTests {
         defer { try? FileManager.default.removeItem(at: home) }
         try executeSQL(at: home.appendingPathComponent("thread_history_1.sqlite"), """
             CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, error_json TEXT, started_at INTEGER);
-            INSERT INTO thread_turns VALUES ('finished', '001', 'failed', 'usageLimitExceeded', 1);
+            INSERT INTO thread_turns VALUES ('finished', '001', 'failed', '{"codexErrorInfo":"usageLimitExceeded","message":"usage limit"}', 1);
             INSERT INTO thread_turns VALUES ('finished', '002', 'completed', NULL, 2);
-            INSERT INTO thread_turns VALUES ('still-paused', '003', 'failed', 'usageLimitExceeded', 3);
-            INSERT INTO thread_turns VALUES ('other-error', '004', 'failed', 'usageLimitExceeded', 4);
-            INSERT INTO thread_turns VALUES ('other-error', '005', 'failed', 'networkUnavailable', 5);
+            INSERT INTO thread_turns VALUES ('still-paused', '003', 'failed', '{"codexErrorInfo":"usageLimitExceeded","message":"usage limit"}', 3);
+            INSERT INTO thread_turns VALUES ('other-error', '004', 'failed', '{"codexErrorInfo":"usageLimitExceeded","message":"usage limit"}', 4);
+            INSERT INTO thread_turns VALUES ('other-error', '005', 'failed', '{"codexErrorInfo":"networkUnavailable","message":"network"}', 5);
             INSERT INTO thread_turns VALUES ('paused-again', '006', 'completed', NULL, 6);
-            INSERT INTO thread_turns VALUES ('paused-again', '007', 'failed', 'usageLimitExceeded', 7);
+            INSERT INTO thread_turns VALUES ('paused-again', '007', 'failed', '{"codexErrorInfo":"usageLimitExceeded","message":"usage limit"}', 7);
             """)
         try executeSQL(at: home.appendingPathComponent("state_5.sqlite"), """
             CREATE TABLE threads (id TEXT, title TEXT, cwd TEXT, source TEXT, archived INTEGER, updated_at INTEGER, updated_at_ms INTEGER);
@@ -85,7 +85,7 @@ struct ResumeSafetyTests {
             INSERT INTO thread_turns VALUES ('finished', '002', 'completed', NULL, 2);
             INSERT INTO thread_turns VALUES ('working', '003', 'inProgress', NULL, 3);
             INSERT INTO thread_turns VALUES ('queued', '004', 'queued', NULL, 4);
-            INSERT INTO thread_turns VALUES ('failed', '005', 'failed', 'usageLimitExceeded', 5);
+            INSERT INTO thread_turns VALUES ('failed', '005', 'failed', '{"codexErrorInfo":"usageLimitExceeded","message":"usage limit"}', 5);
             """)
         let reader = SQLiteReader(codexHome: home.path)
         #expect(reader.activeThreadIds(for: ["finished", "working", "queued", "failed"])
@@ -104,7 +104,7 @@ struct ResumeSafetyTests {
         let stateURL = home.appendingPathComponent("state_5.sqlite")
         try executeSQL(at: historyURL, """
             CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, status TEXT, error_json TEXT, started_at INTEGER);
-            INSERT INTO thread_turns VALUES ('paused', '001', 'failed', 'usageLimitExceeded', 1);
+            INSERT INTO thread_turns VALUES ('paused', '001', 'failed', '{"codexErrorInfo":"usageLimitExceeded","message":"usage limit"}', 1);
             """)
         try executeSQL(at: stateURL, """
             CREATE TABLE threads (id TEXT, title TEXT, cwd TEXT, source TEXT, archived INTEGER, updated_at INTEGER, updated_at_ms INTEGER);

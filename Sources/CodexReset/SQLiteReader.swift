@@ -17,6 +17,13 @@ struct PausedThread {
     let failedTurnId: String?
 }
 
+struct TurnSnapshot {
+    let threadId: String
+    let turnId: String
+    let status: String
+    let errorJson: String?
+}
+
 final class SQLiteReader {
     let codexHome: String
 
@@ -40,7 +47,7 @@ final class SQLiteReader {
                 FROM thread_turns
                 GROUP BY thread_id
             ) m ON t.thread_id = m.thread_id AND t.turn_id = m.latest_turn
-            WHERE t.status = 'failed' AND t.error_json LIKE '%usageLimitExceeded%'
+            WHERE t.status = 'failed'
             ORDER BY t.turn_id DESC
             LIMIT ?
             """,
@@ -53,7 +60,8 @@ final class SQLiteReader {
             let failedTurnId = row[1] as? String ?? ""
             let errorJson = row[2] as? String ?? ""
             let failedAt = row[3] as? Int ?? 0
-            guard !threadId.isEmpty, !failedTurnId.isEmpty else { continue }
+            guard !threadId.isEmpty, !failedTurnId.isEmpty,
+                  QuotaError.isUsageLimit(errorJson) else { continue }
             // 过滤子代理线程（主对话派生的 subagent，非用户独立对话，无需单独继续）
             if isSubagentThread(threadId: threadId) { continue }
             let title = displayTitle(threadId: threadId, stateTitle: threadTitle(threadId: threadId))
@@ -99,6 +107,86 @@ final class SQLiteReader {
             }
         }
         return active
+    }
+
+    // MARK: - 发送回执 / 状态核对
+
+    func latestTurn(threadId: String) -> TurnSnapshot? {
+        guard let row = queryRow(path: threadHistoryPath, sql: """
+            SELECT turn_id, status, error_json
+            FROM thread_turns
+            WHERE thread_id = ?
+            ORDER BY turn_id DESC
+            LIMIT 1
+            """, args: [threadId]),
+            let turnId = row[0] as? String,
+            let status = row[1] as? String else { return nil }
+        return TurnSnapshot(threadId: threadId, turnId: turnId, status: status,
+                            errorJson: row[2] as? String)
+    }
+
+    /// nil 表示数据库暂时不可读；调用方不得把 nil 当成「已恢复」。
+    func isLatestQuotaFailure(threadId: String, failedTurnId: String) -> Bool? {
+        guard let rows = queryRows(path: threadHistoryPath, sql: """
+            SELECT turn_id, status, error_json
+            FROM thread_turns
+            WHERE thread_id = ?
+            ORDER BY turn_id DESC
+            LIMIT 1
+            """, args: [threadId]),
+            let row = rows.first,
+            let turnId = row[0] as? String,
+            let status = row[1] as? String else { return nil }
+        return turnId == failedTurnId && status == "failed" && QuotaError.isUsageLimit(row[2] as? String ?? "")
+    }
+
+    /// nil 表示数据库暂时不可读。
+    func hasNewTurn(threadId: String, after failedTurnId: String) -> Bool? {
+        guard let latest = latestTurn(threadId: threadId) else {
+            return queryRows(path: threadHistoryPath,
+                             sql: "SELECT 1 FROM thread_turns WHERE thread_id = ? LIMIT 1",
+                             args: [threadId]) == nil ? nil : false
+        }
+        return latest.turnId != failedTurnId
+    }
+
+    func latestUserMessageOrdinal(threadId: String) -> Int64? {
+        guard let rows = queryRows(path: threadHistoryPath, sql: """
+            SELECT MAX(rollout_ordinal)
+            FROM thread_items
+            WHERE thread_id = ? AND item_type = 'userMessage'
+            """, args: [threadId]) else { return nil }
+        guard let value = rows.first?.first else { return 0 }
+        return Int64(value as? Int ?? 0)
+    }
+
+    /// 在基线之后是否出现以 command 结尾的 userMessage。nil 表示数据库不可读。
+    func userMessageReceived(threadId: String, command: String, afterOrdinal: Int64) -> Bool? {
+        guard let rows = queryRows(path: threadHistoryPath, sql: """
+            SELECT item_json
+            FROM thread_items
+            WHERE thread_id = ? AND item_type = 'userMessage' AND rollout_ordinal > ?
+            ORDER BY rollout_ordinal DESC
+            """, args: [threadId, Int(afterOrdinal)]) else { return nil }
+        let expected = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expected.isEmpty else { return false }
+        for row in rows {
+            guard let json = row[0] as? String,
+                  let data = json.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let parts = obj["content"] as? [[String: Any]] else { continue }
+            let text = parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(expected) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func rolloutPath(threadId: String) -> String? {
+        queryRow(path: stateDbPath,
+                 sql: "SELECT rollout_path FROM threads WHERE id = ?",
+                 args: [threadId])?[0] as? String
     }
 
     /// 列出所有对话（含未暂停的），按项目分组用；过滤归档与子代理线程，最新在前
@@ -153,24 +241,41 @@ final class SQLiteReader {
         let first = content.first,
         let text = first["text"] as? String else { return nil }
 
-        let cleaned = text
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
-        return String(cleaned.prefix(40))
+        return Self.cleanedTitle(text, maxLength: 40)
     }
 
     /// 显示用标题：Codex 会把对话标题自动更新为最新一条 userMessage（如自动发送的「继续」），
     /// 导致列表标题变成「继续」等无意义短标题。这里做智能回退：
     /// 优先用 state 标题；若它是无意义的短标题（<=2 字，如「继续」），回退到最早 userMessage（原始任务）。
+    /// 标题也会被截断，避免通知/日志被超长首条消息撑爆。
     private func displayTitle(threadId: String, stateTitle: String?) -> String {
         if let stateTitle, !stateTitle.isEmpty, stateTitle.count >= 3 {
-            return stateTitle
+            let cleaned = Self.cleanedTitle(stateTitle, maxLength: 80)
+            if !cleaned.isEmpty { return cleaned }
         }
         if let fb = fallbackTitle(threadId: threadId), !fb.isEmpty {
             return fb
         }
         return stateTitle ?? "未命名对话"
+    }
+
+    /// 附件上下文块（"# Files mentioned by the user:" 等）不是有意义的标题；
+    /// 去掉块后取剩余文本，否则显示「附件对话」。
+    private static func cleanedTitle(_ text: String, maxLength: Int) -> String {
+        var cleaned = text
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachmentPrefixes = ["# Files mentioned by the user:", "# Applications mentioned by the user:"]
+        if attachmentPrefixes.contains(where: { cleaned.hasPrefix($0) }) {
+            let paragraphs = text.components(separatedBy: "\n\n")
+                .map { $0.replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("# ") }
+            cleaned = paragraphs.last ?? "附件对话"
+        }
+        guard !cleaned.isEmpty else { return "" }
+        return String(cleaned.prefix(maxLength))
     }
 
     private func threadTitle(threadId: String) -> String? {
@@ -297,4 +402,14 @@ final class SQLiteReader {
 // CodexReset intentionally does not read or write ~/.codex/config.toml.
 // The old remote_control toggle was removed by Codex 0.173.0, and leaving the
 // writing code in place would violate the "do not modify user configs" rule.
+
+enum QuotaError {
+    /// 只认结构化字段，不用 LIKE/正文模糊匹配。
+    static func isUsageLimit(_ errorJson: String) -> Bool {
+        guard let data = errorJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = obj["codexErrorInfo"] as? String else { return false }
+        return code == "usageLimitExceeded" || code == "usage_limit_exceeded"
+    }
+}
 
