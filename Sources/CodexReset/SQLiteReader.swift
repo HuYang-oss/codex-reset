@@ -18,7 +18,7 @@ struct PausedThread: Identifiable {
     let failedTurnId: String?
 }
 
-struct TurnSnapshot {
+struct TurnSnapshot: Equatable {
     let threadId: String
     let turnId: String
     let status: String
@@ -80,21 +80,63 @@ final class SQLiteReader {
             args: [limit]
         ) else { return nil }
 
+        let candidates: [(threadId: String, failedTurnId: String, errorJson: String, failedAt: Int)] =
+            rows.compactMap { row in
+                guard let threadId = row[0] as? String, !threadId.isEmpty,
+                      let failedTurnId = row[1] as? String, !failedTurnId.isEmpty,
+                      let errorJson = row[2] as? String,
+                      QuotaError.isUsageLimit(errorJson) else { return nil }
+                return (threadId, failedTurnId, errorJson, row[3] as? Int ?? 0)
+            }
+        guard !candidates.isEmpty else { return [] }
+
+        // 一次批量读取标题/项目/来源，避免每个暂停对话各开三次数据库连接。
+        let metadata = threadMetadata(threadIds: Array(Set(candidates.map(\.threadId))))
         var result: [PausedThread] = []
-        for row in rows {
-            let threadId = row[0] as? String ?? ""
-            let failedTurnId = row[1] as? String ?? ""
-            let errorJson = row[2] as? String ?? ""
-            let failedAt = row[3] as? Int ?? 0
-            guard !threadId.isEmpty, !failedTurnId.isEmpty,
-                  QuotaError.isUsageLimit(errorJson) else { continue }
+        for candidate in candidates {
+            let meta = metadata[candidate.threadId]
             // 过滤子代理线程（主对话派生的 subagent，非用户独立对话，无需单独继续）
-            if isSubagentThread(threadId: threadId) { continue }
-            let title = displayTitle(threadId: threadId, stateTitle: threadTitle(threadId: threadId))
-            let cwd = threadCwd(threadId: threadId) ?? ""
-            let hint = Self.extractRecoveryHint(from: errorJson)
-            result.append(PausedThread(threadId: threadId, title: title, cwd: cwd,
-                                       recoveryHint: hint, failedAt: failedAt, failedTurnId: failedTurnId))
+            if let source = meta?.source,
+               source.trimmingCharacters(in: .whitespaces).hasPrefix(#"{"subagent""#) {
+                continue
+            }
+            let title = displayTitle(threadId: candidate.threadId, stateTitle: meta?.title)
+            let cwd = meta?.cwd ?? ""
+            let hint = Self.extractRecoveryHint(from: candidate.errorJson)
+            result.append(PausedThread(threadId: candidate.threadId, title: title, cwd: cwd,
+                                       recoveryHint: hint, failedAt: candidate.failedAt,
+                                       failedTurnId: candidate.failedTurnId))
+        }
+        return result
+    }
+
+    private struct ThreadMetadata {
+        let title: String?
+        let cwd: String
+        let source: String?
+    }
+
+    /// 批量读取 `threads` 的标题/项目/来源。SQLite 变量上限内分批。
+    private func threadMetadata(threadIds: [String]) -> [String: ThreadMetadata] {
+        guard !threadIds.isEmpty else { return [:] }
+        var result: [String: ThreadMetadata] = [:]
+        for start in stride(from: 0, to: threadIds.count, by: 400) {
+            let batch = Array(threadIds[start..<min(start + 400, threadIds.count)])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            let sql = """
+                SELECT id, \(effectiveTitleSQL), cwd, source
+                FROM threads
+                WHERE id IN (\(placeholders))
+                """
+            guard let rows = queryRows(path: stateDbPath, sql: sql, args: batch) else { continue }
+            for row in rows {
+                guard let id = row[0] as? String, !id.isEmpty else { continue }
+                result[id] = ThreadMetadata(
+                    title: row[1] as? String,
+                    cwd: row[2] as? String ?? "",
+                    source: row[3] as? String
+                )
+            }
         }
         return result
     }

@@ -4,8 +4,28 @@ import AppKit
 /// （⌘A/C/V/X/Z、⇧⌘Z）由 App 主菜单的 key equivalent 经 Responder Chain
 /// 发送给当前 first responder。没有主菜单时，SwiftUI TextField 的右键菜单
 /// 仍可粘贴，但 ⌘V/⌘A 不会被 AppKit 路由。
+@MainActor
 enum AppMainMenu {
-    @MainActor
+    static var openSettingsHandler: (() -> Void)?
+    static var closeWindowHandler: (() -> Void)?
+    static var focusSearchHandler: (() -> Void)?
+
+    private static let actionTarget = ActionTarget()
+
+    private final class ActionTarget: NSObject {
+        @objc func showSettings(_ sender: Any?) {
+            Task { @MainActor in AppMainMenu.openSettingsHandler?() }
+        }
+
+        @objc func closeWindow(_ sender: Any?) {
+            Task { @MainActor in AppMainMenu.closeWindowHandler?() }
+        }
+
+        @objc func findChat(_ sender: Any?) {
+            Task { @MainActor in AppMainMenu.focusSearchHandler?() }
+        }
+    }
+
     static func install() {
         let mainMenu = NSMenu()
         mainMenu.autoenablesItems = true
@@ -17,6 +37,13 @@ enum AppMainMenu {
         appMenu.addItem(withTitle: L("关于 CodexReset", "About CodexReset"),
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                         keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let settingsItem = appMenu.addItem(
+            withTitle: L("设置…", "Settings…"),
+            action: #selector(ActionTarget.showSettings(_:)),
+            keyEquivalent: ","
+        )
+        settingsItem.target = actionTarget
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: L("隐藏 CodexReset", "Hide CodexReset"),
                         action: #selector(NSApplication.hide(_:)),
@@ -34,6 +61,19 @@ enum AppMainMenu {
                         keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
+
+        // File menu
+        let fileItem = NSMenuItem()
+        fileItem.title = L("文件", "File")
+        let fileMenu = NSMenu(title: L("文件", "File"))
+        let closeItem = fileMenu.addItem(
+            withTitle: L("关闭窗口", "Close Window"),
+            action: #selector(ActionTarget.closeWindow(_:)),
+            keyEquivalent: "w"
+        )
+        closeItem.target = actionTarget
+        fileItem.submenu = fileMenu
+        mainMenu.addItem(fileItem)
 
         // Edit menu: actions target nil, so AppKit sends them down the
         // responder chain to the field editor of the focused text field.
@@ -65,6 +105,13 @@ enum AppMainMenu {
         editMenu.addItem(withTitle: L("全选", "Select All"),
                          action: Selector(("selectAll:")),
                          keyEquivalent: "a")
+        editMenu.addItem(.separator())
+        let findItem = editMenu.addItem(
+            withTitle: L("查找对话", "Find Chat"),
+            action: #selector(ActionTarget.findChat(_:)),
+            keyEquivalent: "f"
+        )
+        findItem.target = actionTarget
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 

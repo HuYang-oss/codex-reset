@@ -7,10 +7,16 @@ protocol AppServerTransport: AnyObject {
     var onClose: ((Swift.Error?) -> Void)? { get set }
     var isOpen: Bool { get }
     var diagnosticTail: String { get }
+    /// 本传输拥有的子进程 PID（仅 stdio 自有 server 有值）。
+    var ownedProcessIdentifier: Int32? { get }
 
     func start() throws
     func send(_ text: String) throws
     func close()
+}
+
+extension AppServerTransport {
+    var ownedProcessIdentifier: Int32? { nil }
 }
 
 /// `codex app-server` 的标准输入/输出传输（换行分隔 JSON-RPC）。
@@ -58,6 +64,12 @@ final class StdioTransport: AppServerTransport {
         stateLock.lock(); defer { stateLock.unlock() }
         guard open else { return false }
         return process?.isRunning ?? false
+    }
+
+    var ownedProcessIdentifier: Int32? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard let process, process.isRunning else { return nil }
+        return process.processIdentifier
     }
 
     init(binaryPath: String, codexHome: String) {
@@ -237,6 +249,8 @@ final class StdioTransport: AppServerTransport {
         stderrHandle = nil
         stdoutHandle = nil
         stdinHandle = nil
+        stateLock.lock()
         process = nil
+        stateLock.unlock()
     }
 }

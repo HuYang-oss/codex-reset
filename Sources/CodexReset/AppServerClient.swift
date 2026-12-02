@@ -55,6 +55,9 @@ final class AppServerClient {
     /// 该进程已退出或即将退出，锁会由内核释放。
     var isConnected: Bool { transport.isOpen }
 
+    /// 本 App 自有 app-server 的 PID（仅 stdio 传输）。
+    var serverPID: Int32? { transport.ownedProcessIdentifier }
+
     /// 启动传输（stdio：拉起并持有子进程）
     func connect() throws {
         try transport.start()
@@ -67,8 +70,10 @@ final class AppServerClient {
 
     /// 协议握手：initialize 请求 + initialized 通知
     func initialize() async throws {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+            ?? "2.0.0"
         _ = try await request("initialize", params: [
-            "clientInfo": ["name": "CodexReset", "version": "1.0.4"],
+            "clientInfo": ["name": "CodexReset", "version": version],
             "capabilities": ["experimentalApi": true]
         ])
         try notify("initialized", params: [:])
@@ -102,6 +107,15 @@ final class AppServerClient {
             as: GoalGetResult.self
         )
         return result.goal
+    }
+
+    /// 本进程当前加载的线程 ID。不取写锁，只反映本 app-server 的已加载集合。
+    /// nil 表示请求失败/不可读，调用方不得把它当成「空集合」。
+    func loadedThreads() async -> Set<String>? {
+        guard let result = try? await request(
+            "thread/loaded/list", params: [:], timeout: 5
+        ), let data = result["data"] as? [String] else { return nil }
+        return Set(data)
     }
 
     /// 只用于额度恢复后把 usageLimited 的 Goal 恢复为 active。

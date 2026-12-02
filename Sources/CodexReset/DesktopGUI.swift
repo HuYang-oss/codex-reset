@@ -20,6 +20,18 @@ enum GUISendError: Swift.Error, CustomStringConvertible {
     }
 }
 
+/// GUI 输入失败后的残留清理结果。
+enum DraftCleanupResult: Equatable {
+    /// 输入框内容精确等于本次输入，已清除。
+    case cleared
+    /// 输入框本来就是空的。
+    case alreadyClean
+    /// 输入框内容不是本次输入（可能是用户写的），未触碰。
+    case userContentPresent
+    /// 无法安全清理（不在前台/窗口不匹配/辅助功能不可用等）。
+    case notAttempted(String)
+}
+
 /// 桌面端 GUI 发送事务（最后手段）：
 /// 深链打开目标对话 → 校验前台窗口标题 → 找到唯一输入框 →
 /// 确认输入框为空（有草稿就拒绝）→ 聚焦 → 粘贴 → 校验 → 回车。
@@ -48,23 +60,42 @@ enum GUIContinuation {
         guard !expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw GUISendError.preflight("目标对话标题为空")
         }
-        guard NSWorkspace.shared.open(url) else {
-            throw GUISendError.preflight("无法打开目标对话")
-        }
-        Thread.sleep(forTimeInterval: 2.0)
-
         guard let app = NSRunningApplication.runningApplications(
             withBundleIdentifier: desktopApp.bundleIdentifier
         ).first else {
             throw GUISendError.preflight("Codex 桌面 app 未运行")
         }
-        app.activate(options: [.activateIgnoringOtherApps])
-        let activateDeadline = Date().addingTimeInterval(2)
-        while !app.isActive && Date() < activateDeadline {
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        guard app.isActive else {
-            throw GUISendError.preflight("无法激活 Codex 桌面 app")
+
+        // 如果目标对话已经在前台，不重新打开深链，也不打扰用户；
+        // 先做一次只读草稿检查，有草稿立即拒绝（连窗口都不切换）。
+        let alreadyFront = app.isActive && {
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            guard let window = focusedWindow(root) else { return false }
+            return ChatTitleIdentity.matches(
+                windowTitle: string(window, kAXTitleAttribute), expected: expectedTitle
+            )
+        }()
+        if alreadyFront {
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            if let window = focusedWindow(root), let composer = uniqueComposer(window: window) {
+                let value = try composerValue(composer)
+                guard value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw GUISendError.draft("Codex 输入框已有未发送内容，已拒绝覆盖/提交")
+                }
+            }
+        } else {
+            guard NSWorkspace.shared.open(url) else {
+                throw GUISendError.preflight("无法打开目标对话")
+            }
+            Thread.sleep(forTimeInterval: 2.0)
+            app.activate(options: [.activateIgnoringOtherApps])
+            let activateDeadline = Date().addingTimeInterval(2)
+            while !app.isActive && Date() < activateDeadline {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            guard app.isActive else {
+                throw GUISendError.preflight("无法激活 Codex 桌面 app")
+            }
         }
 
         let root = AXUIElementCreateApplication(app.processIdentifier)
@@ -120,6 +151,62 @@ enum GUIContinuation {
             throw GUISendError.inputUncertain("无法发送回车；输入框可能已有内容")
         }
         Thread.sleep(forTimeInterval: 0.2)
+    }
+
+    /// 输入失败后的安全清理：只有在 Codex 位于前台、前台窗口确实是目标对话、
+    /// 且输入框内容精确等于本次指令时，才 Cmd+A + Delete 清掉自己留下的残留。
+    /// 任何条件不满足都保持原样，绝不触碰用户草稿或抢焦点。
+    static func cleanupOwnedDraft(threadId: String,
+                                  command: String,
+                                  expectedTitle: String,
+                                  desktopApp: CodexRuntime.DesktopApp) -> DraftCleanupResult {
+        guard ThreadID.isValid(threadId) else {
+            return .notAttempted("无效的线程 ID")
+        }
+        guard !ScreenLockMonitor.isSessionLocked() else {
+            return .notAttempted("屏幕已锁定")
+        }
+        guard AppleScriptAutomation.hasAccessibilityPermission() else {
+            return .notAttempted("辅助功能未授权")
+        }
+        guard let app = NSRunningApplication.runningApplications(
+            withBundleIdentifier: desktopApp.bundleIdentifier
+        ).first else {
+            return .notAttempted("Codex 桌面端未运行")
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
+            return .notAttempted("Codex 不在前台")
+        }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        guard let window = focusedWindow(root) else {
+            return .notAttempted("无法读取前台窗口")
+        }
+        let title = string(window, kAXTitleAttribute)
+        guard ChatTitleIdentity.matches(windowTitle: title, expected: expectedTitle) else {
+            return .notAttempted("前台窗口不是目标对话")
+        }
+        guard let composer = uniqueComposer(window: window) else {
+            return .notAttempted("无法唯一定位输入框")
+        }
+        let value = (try? composerValue(composer)) ?? ""
+        let current = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if current.isEmpty { return .alreadyClean }
+        let expected = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !expected.isEmpty, current == expected else {
+            return .userContentPresent
+        }
+        do {
+            try focus(composer: composer, root: root)
+            try postKey(0, flags: .maskCommand) // Cmd+A
+            try postKey(51, flags: [])          // Delete
+            Thread.sleep(forTimeInterval: 0.25)
+            let after = (try? composerValue(composer)) ?? ""
+            return after.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? .cleared
+                : .notAttempted("清除后输入框仍非空")
+        } catch {
+            return .notAttempted("清理失败：\(error)")
+        }
     }
 
     /// 只读诊断：不做深链跳转、不点击、不输入，只报告当前前台窗口、
@@ -244,18 +331,31 @@ enum GUIContinuation {
     private static func waitForComposer(window: AXUIElement, windowFrame: CGRect) throws -> AXUIElement {
         let deadline = Date().addingTimeInterval(6)
         repeat {
-            let candidates = scan(window, limit: 8000, seconds: 2).filter { element in
-                isComposerCandidate(
-                    role: string(element, kAXRoleAttribute),
-                    enabled: (attr(element, kAXEnabledAttribute) as? Bool) ?? false,
-                    frame: frame(of: element) ?? .zero,
-                    windowFrame: windowFrame
-                )
+            if let composer = uniqueComposer(window: window, windowFrame: windowFrame) {
+                return composer
             }
-            if candidates.count == 1 { return candidates[0] }
             Thread.sleep(forTimeInterval: 0.5)
         } while Date() < deadline
         throw GUISendError.preflight("无法唯一定位输入框；未输入任何内容")
+    }
+
+    /// 唯一输入框（用于清理残留；不做等待）。
+    private static func uniqueComposer(window: AXUIElement) -> AXUIElement? {
+        let windowFrame = Self.frame(of: window) ?? .zero
+        return uniqueComposer(window: window, windowFrame: windowFrame)
+    }
+
+    private static func uniqueComposer(window: AXUIElement, windowFrame: CGRect) -> AXUIElement? {
+        guard windowFrame.width > 0, windowFrame.height > 0 else { return nil }
+        let candidates = scan(window, limit: 8000, seconds: 2).filter { element in
+            isComposerCandidate(
+                role: string(element, kAXRoleAttribute),
+                enabled: (attr(element, kAXEnabledAttribute) as? Bool) ?? false,
+                frame: frame(of: element) ?? .zero,
+                windowFrame: windowFrame
+            )
+        }
+        return candidates.count == 1 ? candidates[0] : nil
     }
 
     private static func composerValue(_ composer: AXUIElement) throws -> String {

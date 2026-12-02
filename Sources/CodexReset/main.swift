@@ -39,10 +39,11 @@ if let idx = CommandLine.arguments.firstIndex(of: "--continue"), idx + 1 < Comma
     dispatchMain()
 }
 
-// 无头模式：--query 打印用量与暂停线程后退出（便于脚本/调试）
+// 无头模式：--query 打印用量与暂停线程后退出（便于脚本/调试）。
+// 只读模式：不写活动日志、不改用量历史/偏好、不自动继续。
 if CommandLine.arguments.contains("--query") {
     Task { @MainActor in
-        let model = AppModel()
+        let model = AppModel(readOnly: true)
         await model.runHeadlessQuery()
         exit(0)
     }

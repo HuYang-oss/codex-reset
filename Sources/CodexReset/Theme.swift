@@ -1,6 +1,14 @@
 import SwiftUI
+import AppKit
 
-/// 自适应浅色/深色配色。主面板和设置窗口共享，保持原有暖色强调色。
+/// 自适应浅色/深色配色。
+///
+/// 原则：
+/// - 背景、表面、分隔线、强调色全部使用系统语义色，跟随用户强调色、
+///   深浅色、Increase Contrast 与 Reduce Transparency；
+/// - 橙色只表达“警告/额度偏低”，不再同时承担品牌强调和选中态；
+/// - 内容层不使用 Liquid Glass；系统 Popover 自带材质由系统处理；
+/// - 自定义状态色仅用于图标/进度等非正文元素，正文一律 `.primary`/`.secondary`。
 struct AppPalette {
     let scheme: ColorScheme
 
@@ -15,43 +23,95 @@ struct AppPalette {
 
     private var dark: Bool { forcedDark ?? (scheme == .dark) }
 
+    /// 设置窗口/普通测试窗口的内容背景。Popover 不使用它（让系统玻璃透出）。
     var background: Color {
-        dark ? Color(red: 0.07, green: 0.086, blue: 0.118)
-             : Color(red: 0.95, green: 0.945, blue: 0.93)
+        Color(nsColor: .windowBackgroundColor)
     }
 
+    /// 内容卡片/分组表面，使用系统控件背景。
     var card: Color {
-        dark ? Color(red: 0.106, green: 0.141, blue: 0.188) : .white
+        Color(nsColor: .controlBackgroundColor)
     }
 
+    /// 输入框、编辑器等文本表面。
     var inset: Color {
-        dark ? Color.white.opacity(0.05) : Color.black.opacity(0.03)
+        Color(nsColor: .textBackgroundColor)
     }
 
     var border: Color {
-        dark ? Color.white.opacity(0.12) : Color.black.opacity(0.07)
+        Color(nsColor: .separatorColor)
     }
 
     var divider: Color {
-        dark ? Color.white.opacity(0.10) : Color.black.opacity(0.05)
+        Color(nsColor: .separatorColor)
     }
 
+    /// 交互强调色：跟随系统强调色，不再使用固定暖橙。
     var accent: Color {
-        dark ? Color(red: 1.0, green: 0.68, blue: 0.42)
-             : Color(red: 0.72, green: 0.33, blue: 0.10)
+        Color.accentColor
     }
 
-    var buttonTop: Color {
-        dark ? Color(red: 0.80, green: 0.42, blue: 0.18)
-             : Color(red: 0.86, green: 0.45, blue: 0.15)
+    /// 选中行背景：低饱和强调色 tint，文字仍用 `.primary`。
+    var selectionBackground: Color {
+        Color.accentColor.opacity(dark ? 0.18 : 0.12)
     }
 
-    var buttonBottom: Color {
-        dark ? Color(red: 0.60, green: 0.28, blue: 0.10)
-             : Color(red: 0.72, green: 0.33, blue: 0.10)
+    /// 警告条背景/边框：橙色只作为状态信号。
+    var warningBackground: Color {
+        Color(nsColor: .systemYellow).opacity(dark ? 0.14 : 0.12)
     }
 
+    var warningBorder: Color {
+        Color(nsColor: .systemOrange).opacity(0.35)
+    }
+
+    /// 警告图标/边框使用的深色琥珀；正文不要用它。
+    var warningText: Color {
+        dark ? Color(red: 1.0, green: 0.80, blue: 0.43)
+             : Color(red: 0.55, green: 0.30, blue: 0.0)
+    }
+
+    /// 成功/失败图标色；仅用于小图标或进度，正文用 `.primary`。
+    var successText: Color {
+        dark ? Color(nsColor: .systemGreen)
+             : Color(red: 0.12, green: 0.39, blue: 0.20)
+    }
+
+    var dangerText: Color {
+        dark ? Color(nsColor: .systemRed)
+             : Color(red: 0.67, green: 0.13, blue: 0.10)
+    }
+
+    /// 额度条：正常跟随强调色，偏低橙色，耗尽红色。
+    func quotaBarColor(remaining: Int) -> Color {
+        if remaining <= 0 { return Color(nsColor: .systemRed) }
+        if remaining <= 20 { return Color(nsColor: .systemOrange) }
+        return Color.accentColor
+    }
+
+    /// 状态图标颜色。TaskTone 本身已表达语义，这里只提供系统色。
+    func statusColor(for tone: TaskTone) -> Color {
+        switch tone {
+        case .neutral:
+            return Color(nsColor: .secondaryLabelColor)
+        case .waiting, .warning:
+            return Color(nsColor: .systemOrange)
+        case .active:
+            return Color.accentColor
+        case .success:
+            return Color(nsColor: .systemGreen)
+        case .failure:
+            return Color(nsColor: .systemRed)
+        }
+    }
+
+    /// 键盘焦点指示器（系统统一焦点环颜色）。
+    var focusRing: Color {
+        Color(nsColor: .keyboardFocusIndicatorColor)
+    }
+
+    /// 日志文本表面。
     var logBackground: Color {
-        dark ? Color.white.opacity(0.04) : Color.black.opacity(0.03)
+        Color(nsColor: .textBackgroundColor)
     }
 }

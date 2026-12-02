@@ -8,5 +8,9 @@
 *.swp
 *~
 
+# Project-level agent skills (canonical copies live outside the repo)
+.claude/
+.agents/
+
 # Release artifacts (built locally, assets uploaded to GitHub Releases)
 dist/

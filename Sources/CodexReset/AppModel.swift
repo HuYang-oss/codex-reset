@@ -24,6 +24,13 @@ final class AppModel: ObservableObject {
     @Published var selectedThreadIds: Set<String> = [] {
         didSet {
             UserDefaults.standard.set(Array(selectedThreadIds), forKey: "selectedThreadIds")
+            // 取消勾选即停止守护：取消观察任务并清理该线程的恢复生命周期。
+            for threadId in oldValue.subtracting(selectedThreadIds) {
+                cancelRecoveryObserver(threadId)
+                recoveryJournal.clear(threadId: threadId)
+                draftCooldowns.removeValue(forKey: threadId)
+            }
+            refreshRecoveryRecords()
             updateIdleSleepPrevention()
         }
     }
@@ -41,6 +48,10 @@ final class AppModel: ObservableObject {
     @Published var autoContinue: Bool {
         didSet {
             UserDefaults.standard.set(autoContinue, forKey: "autoContinue")
+            if !autoContinue {
+                for task in recoveryObservers.values { task.cancel() }
+                recoveryObservers.removeAll()
+            }
             updateIdleSleepPrevention()
         }
     }
@@ -79,6 +90,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var goalReadError: String?
 
     let codexHome: String
+    /// 诊断查询模式：不写活动日志、不改用量历史/偏好、不自动继续。
+    let readOnly: Bool
     let manager: AppServerManager
     private let reader: SQLiteReader
     private let goalReader: GoalReader
@@ -86,10 +99,29 @@ final class AppModel: ObservableObject {
     private let idleSleepManager = IdleSleepManager()
     private let handledFailures = HandledFailures()
     private let resumeRetries = ResumeRetryTracker()
+    private let recoveryJournal = RecoveryJournal()
+    /// 每个线程最近一次恢复生命周期，供界面展示「等待/原生恢复/主动恢复/需处理」。
+    @Published private(set) var recoveryRecords: [String: RecoveryRecord] = [:]
+    /// 已勾选线程的最新 turn 状态；用于没有恢复记录时显示「Codex 正在执行/已结束」。
+    @Published private(set) var liveTurnStatuses: [String: String] = [:]
+    /// 正在观察原生恢复的线程任务；同一线程只保留一个。
+    private var recoveryObservers: [String: Task<Void, Never>] = [:]
+    /// 已经记录过的提示状态，避免每 30 秒重复写同一日志。
+    private var notedRecoveryStates: Set<String> = []
+    /// 检测到用户草稿后，GUI 兜底退避，避免反复抢焦点；手动操作会清除。
+    private var draftCooldowns: [String: Date] = [:]
     let activityLogStore = ActivityLogStore()
     private var client: AppServerClient?
     private var timer: Timer?
     private var reconnectTimer: Timer?
+    /// 面板是否可见；关闭时不扫描全部对话。
+    private var panelVisible = false
+    private var lastAllThreadsRefresh = Date.distantPast
+    private var pollTick = 0
+    private var isRefreshing = false
+    private var idleSleepQueryGeneration = 0
+    /// 截图用假额度模式：绝不执行真实恢复/发送。
+    private var isFakeQuota = false
     /// 记录上一次是否处于「已到上限」状态，用于恢复检测
     private var wasLimited = false
     private var autoContinueRunning = false
@@ -108,6 +140,8 @@ final class AppModel: ObservableObject {
     private var lastQuotaReadAt: Date?
     private var reportedQuotaUnknown = false
     private var reportedQuotaReadTimeout = false
+    /// 连续额度读取失败次数；日志只在首次/每 10 次记录，避免断网时刷屏。
+    private var quotaFailureCount = 0
     private var lastLedgerErrorKey: String?
     /// 本地 SQLite 短暂 BUSY/LOCKED 时保留上一次成功列表，不能把“读不到”当成“没有暂停对话”。
     private var pausedReadFailed = false
@@ -117,8 +151,9 @@ final class AppModel: ObservableObject {
         Task { @MainActor in self?.handleScreenLockChange() }
     }
 
-    init(codexHome: String = AppModel.defaultCodexHome()) {
+    init(codexHome: String = AppModel.defaultCodexHome(), readOnly: Bool = false) {
         self.codexHome = codexHome
+        self.readOnly = readOnly
         self.manager = AppServerManager(codexHome: codexHome)
         self.reader = SQLiteReader(codexHome: codexHome)
         self.goalReader = GoalReader(codexHome: codexHome)
@@ -136,7 +171,13 @@ final class AppModel: ObservableObject {
             Task { @MainActor in self?.notifyNeedAccessibility() }
         }
         engine.retryTracker = resumeRetries
+        // 桌面端发现需在主线程完成；缓存给引擎，供后台 lsof 归属判断与 GUI 使用。
+        if let desktop = CodexRuntime.discoverDesktopApp() {
+            engine.desktopApp = desktop
+            engine.desktopBundlePath = desktop.bundleURL.path
+        }
         loadResetHistory()
+        refreshRecoveryRecords()
     }
 
     nonisolated static func defaultCodexHome() -> String {
@@ -148,6 +189,68 @@ final class AppModel: ObservableObject {
 
     var quotaStatus: QuotaStatus? {
         rateLimits.map(QuotaStatus.init)
+    }
+
+    // MARK: - 面向界面的状态
+
+    /// 菜单栏/面板顶部的整体状态。优先级：需处理 > 执行中 > 观察中 > 等待额度 > 待命。
+    var guardianStatus: GuardianStatus {
+        if connectionMode == "connecting" || connectionMode == "reconnecting" {
+            return .connecting
+        }
+        if connectionMode == "none" { return .disconnected }
+        let known = Set(pausedThreads.map(\.threadId)).union(allThreads.map(\.threadId))
+        let selected = selectedThreadIds.intersection(known)
+        guard !selected.isEmpty else { return .idle }
+        let records = selected.compactMap { recoveryRecords[$0] }
+        let attention = records.filter {
+            $0.phase == .needsHuman || $0.phase == .failed || $0.phase == .blocked
+        }.count
+        if attention > 0 { return .needsAttention(count: attention) }
+        let running = records.filter {
+            $0.phase == .nativeRunning || $0.phase == .delivering ||
+            $0.phase == .awaitingReceipt || $0.phase == .runningOurs
+        }.count
+        if running > 0 { return .running(count: running) }
+        let watching = records.filter {
+            $0.phase == .observingNative || $0.phase == .goalActivated ||
+            $0.phase == .quotaConfirming
+        }.count
+        if watching > 0 { return .watching(count: watching) }
+        let stopped = records.filter { $0.phase == .stopped }.count
+        if stopped > 0 { return .stopped(count: stopped) }
+        let pausedSelected = pausedThreads.filter { selected.contains($0.threadId) }
+        if quotaStatus?.canAutoResume != true, !pausedSelected.isEmpty {
+            return .waitingQuota(
+                count: pausedSelected.count,
+                resetsAt: quotaStatus?.blockingResetAt ?? quotaStatus?.main.primary?.resetsAt
+            )
+        }
+        return .idle
+    }
+
+    /// 单个对话的展示状态。内部状态更细，普通用户只需看懂这一层。
+    func taskPresentation(for threadId: String) -> TaskPresentation {
+        let isPaused = pausedThreads.contains { $0.threadId == threadId }
+        return TaskPresentation.from(
+            record: recoveryRecords[threadId],
+            goal: goalStatuses[threadId],
+            isSelected: selectedThreadIds.contains(threadId),
+            isPaused: isPaused,
+            quotaWaiting: quotaStatus?.canAutoResume != true,
+            liveTurnStatus: liveTurnStatuses[threadId]
+        )
+    }
+
+    /// 已勾选任务（暂停在前，其他在后），供面板顶部固定展示。
+    var selectedTaskPresentations: [(thread: PausedThread, presentation: TaskPresentation)] {
+        var seen = Set<String>()
+        var result: [(PausedThread, TaskPresentation)] = []
+        for thread in pausedThreads + allThreads where selectedThreadIds.contains(thread.threadId) {
+            guard seen.insert(thread.threadId).inserted else { continue }
+            result.append((thread, taskPresentation(for: thread.threadId)))
+        }
+        return result
     }
 
     // MARK: - 启动
@@ -231,7 +334,7 @@ final class AppModel: ObservableObject {
     /// 无头模式：连接后立即继续指定线程，打印结果
     func runHeadlessContinue(threadId: String) async {
         await connectAndBegin()
-        let outcome = await engine.continueThread(
+        let outcome = await engine.continueWithPrompt(
             client: client,
             threadId: threadId,
             failedTurnId: nil,
@@ -265,6 +368,8 @@ final class AppModel: ObservableObject {
     private func shutdownConnections() {
         isShuttingDown = true
         automationGeneration += 1
+        for task in recoveryObservers.values { task.cancel() }
+        recoveryObservers.removeAll()
         client?.close()
         client = nil
         timer?.invalidate()
@@ -290,6 +395,8 @@ final class AppModel: ObservableObject {
                 resetReconnectState()
                 let cli = manager.resolvedBinaryPath ?? "未知"
                 let version = manager.resolvedBinaryVersion ?? "未知版本"
+                engine.desktopBundlePath = manager.desktopApp?.bundleURL.path
+                engine.desktopApp = manager.desktopApp
                 appendLog("已启动独立 app-server（CLI: \(cli)，\(version)）",
                           "Started a standalone app-server (CLI: \(cli), \(version))")
                 return true
@@ -313,11 +420,61 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 自适应轮询：无任务时尽量少唤醒；临近额度重置时加快；
+    /// 一次刷新完成后再安排下一次，避免恢复事务与轮询重叠。
     private func startPolling() {
-        refreshNow()
+        scheduleNextPoll(after: 0.2)
+    }
+
+    private func scheduleNextPoll(after delay: TimeInterval? = nil) {
+        guard !isShuttingDown else { return }
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshNow() }
+        let interval = delay ?? currentPollInterval()
+        let t = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isShuttingDown else { return }
+                await self.performRefresh()
+                self.scheduleNextPoll()
+            }
+        }
+        t.tolerance = min(5, interval * 0.2)
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    private func currentPollInterval() -> TimeInterval {
+        guard let quota = quotaStatus else { return 30 }
+        if quota.canAutoResume {
+            // 已看到第一次允许读：10 秒后再读一次即可确认，不必等 30 秒。
+            if consecutiveAvailableReads > 0 && !quotaObservationConfirmed { return 10 }
+            return selectedThreadIds.isEmpty ? 120 : 30
+        }
+        if let reset = quota.blockingResetAt ?? quota.main.primary?.resetsAt,
+           Double(reset) - Date().timeIntervalSince1970 <= 300 {
+            return 10
+        }
+        return 60
+    }
+
+    private func performRefresh() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        pollTick += 1
+        await refreshPausedThreadsAsync()
+        await refreshSelectedTurnStatusesAsync()
+        await reconcileRecoveryRecordsAsync()
+        if panelVisible || Date().timeIntervalSince(lastAllThreadsRefresh) > 300 {
+            await refreshAllThreadsAsync()
+            lastAllThreadsRefresh = Date()
+        }
+        if panelVisible || pollTick % 5 == 0 {
+            accessibilityAuthorized = AppleScriptAutomation.hasAccessibilityPermission()
+        }
+        if let current = client {
+            await refreshRateLimits(client: current)
+        } else if !isConnecting && Date() >= nextReconnectAt {
+            await connectAndBegin()
         }
     }
 
@@ -377,17 +534,26 @@ final class AppModel: ObservableObject {
 
     // MARK: - 刷新
 
-    /// 刷新用量与暂停列表（暂停列表本地读取，不依赖 app-server 连接）
+    /// 立即刷新（屏幕解锁、用户操作等）；完成后重新安排下一次自适应轮询。
     func refreshNow() {
-        refreshPausedThreads()
-        refreshAllThreads()
-        accessibilityAuthorized = AppleScriptAutomation.hasAccessibilityPermission()
-
-        if let current = client {
-            Task { await refreshRateLimits(client: current) }
-        } else if !isConnecting && Date() >= nextReconnectAt {
-            Task { await connectAndBegin() }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.performRefresh()
+            self.scheduleNextPoll()
         }
+    }
+
+    /// 面板显示/关闭时调整刷新策略。关闭后不再每轮扫描全部对话。
+    func setPanelVisible(_ visible: Bool) {
+        panelVisible = visible
+        if visible {
+            lastAllThreadsRefresh = Date.distantPast
+            Task {
+                await refreshAllThreadsAsync()
+                await refreshSelectedTurnStatusesAsync()
+            }
+        }
+        scheduleNextPoll(after: visible ? 1 : nil)
     }
 
     private func handleScreenLockChange() {
@@ -400,11 +566,20 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshRateLimits(client: AppServerClient) async {
+        // 仅用于本机 UI 截图：注入一份可用的额度快照，不读取真实额度、不自动继续。
+        if ProcessInfo.processInfo.environment["CODEXRESET_FAKE_QUOTA"] == "1" {
+            applyFakeQuotaForScreenshots()
+            return
+        }
         do {
             let rl = try await client.requestDecoded("account/rateLimits/read", as: AccountRateLimits.self)
             rateLimits = rl
             lastError = nil
             reportedQuotaReadTimeout = false
+            if quotaFailureCount > 0 {
+                quotaFailureCount = 0
+                appendLog("额度读取已恢复", "Usage reads recovered")
+            }
             if reconnectAttempt > 0 || hasLoggedConnectionFailure {
                 resetReconnectState()
             }
@@ -424,7 +599,11 @@ final class AppModel: ObservableObject {
             }
         } catch {
             lastError = "读取用量失败: \(error)"
-            appendLog("读取用量失败: \(error)", "Failed to read usage: \(error)")
+            quotaFailureCount += 1
+            if quotaFailureCount == 1 || quotaFailureCount % 10 == 0 {
+                appendLog("读取用量失败（连续 \(quotaFailureCount) 次）: \(error)",
+                          "Failed to read usage (consecutive \(quotaFailureCount)): \(error)")
+            }
             consecutiveAvailableReads = 0
             firstAvailableReadAt = nil
             if isTransportFailure(error) {
@@ -441,6 +620,33 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// 仅用于本机 UI 截图；生产环境不设置 CODEXRESET_FAKE_QUOTA。
+    private func applyFakeQuotaForScreenshots() {
+        guard rateLimits == nil else { return }
+        let now = Int(Date().timeIntervalSince1970)
+        let json = """
+        {
+          "rateLimits": {
+            "primary": {"usedPercent": 45, "resetsAt": \(now + 3 * 3600), "windowDurationMins": 300},
+            "secondary": {"usedPercent": 30, "resetsAt": \(now + 6 * 86400), "windowDurationMins": 10080},
+            "planType": "plus"
+          },
+          "ordinaryUsageAllowed": true
+        }
+        """
+        guard let data = json.data(using: .utf8),
+              let snapshot = try? JSONDecoder().decode(AccountRateLimits.self, from: data) else {
+            return
+        }
+        rateLimits = snapshot
+        lastError = nil
+        consecutiveAvailableReads = 2
+        firstAvailableReadAt = Date().addingTimeInterval(-20)
+        lastQuotaReadAt = Date()
+        wasLimited = false
+        isFakeQuota = true
     }
 
     // MARK: - 额度观察
@@ -475,6 +681,7 @@ final class AppModel: ObservableObject {
 
     /// 检测 5 小时窗口重置：resetsAt 变化即记录一个新窗口点
     private func trackWindowReset(_ rl: AccountRateLimits) {
+        guard !readOnly else { return }
         guard let primary = rl.rateLimits.primary, let resetsAt = primary.resetsAt else { return }
         guard lastResetsAt != resetsAt else { return }
         // 5 小时窗口起点 = 下次重置时间 - 5h
@@ -542,20 +749,39 @@ final class AppModel: ObservableObject {
 
     /// Assert only when an opted-in selected chat has a pending quota failure or
     /// an active turn; release automatically on completion/deselection/disable.
+    /// 运行中判断放在后台查询，避免每次列表刷新都在主线程打开 SQLite。
     private func updateIdleSleepPrevention() {
+        guard !readOnly else {
+            applyIdleSleepDecision(false)
+            return
+        }
         let monitoring = keepAwakeForSelectedTasks && autoContinue && !selectedThreadIds.isEmpty
         let hasPendingFailure = monitoring && pausedThreads.contains {
             selectedThreadIds.contains($0.threadId)
         }
-        let hasRunningTurn = monitoring &&
-            !reader.activeThreadIds(for: selectedThreadIds).isEmpty
-        let shouldPrevent = IdleSleepPolicy.shouldPreventIdleSleep(
-            enabled: keepAwakeForSelectedTasks,
-            autoContinueEnabled: autoContinue,
-            hasSelectedQuotaFailure: hasPendingFailure,
-            hasSelectedRunningTurn: hasRunningTurn,
-            isSendingContinue: isWorking && !selectedThreadIds.isEmpty
-        )
+        let sending = monitoring && isWorking
+        guard monitoring else {
+            applyIdleSleepDecision(false)
+            return
+        }
+        if hasPendingFailure || sending {
+            applyIdleSleepDecision(true)
+            return
+        }
+        let selected = selectedThreadIds
+        let home = codexHome
+        idleSleepQueryGeneration += 1
+        let generation = idleSleepQueryGeneration
+        Task { [weak self] in
+            let active = await Task.detached(priority: .utility) {
+                SQLiteReader(codexHome: home).activeThreadIds(for: selected)
+            }.value
+            guard let self, generation == self.idleSleepQueryGeneration else { return }
+            self.applyIdleSleepDecision(!active.isEmpty)
+        }
+    }
+
+    private func applyIdleSleepDecision(_ shouldPrevent: Bool) {
         guard idleSleepManager.setActive(shouldPrevent) else { return }
         idleSleepPreventionActive = idleSleepManager.isActive
         appendLog(
@@ -568,11 +794,30 @@ final class AppModel: ObservableObject {
         )
     }
 
-    /// 刷新「全部对话」列表（面板每次打开时调用）。
-    /// 数据库短暂不可读时保留上一次成功结果。
+    /// 兼容旧调用：后台读取，不阻塞主线程。
     func refreshAllThreads() {
-        if let all = reader.allThreadsOrNil() {
-            allThreads = all.filter { !ignoredThreadIds.contains($0.threadId) }
+        Task { await refreshAllThreadsAsync() }
+    }
+
+    /// 刷新「全部对话」列表与 Goal 状态（面板打开/每 5 分钟）。
+    /// 数据库短暂不可读时保留上一次成功结果。
+    func refreshAllThreadsAsync() async {
+        let home = codexHome
+        let ignored = ignoredThreadIds
+        let snapshot = await Task.detached(priority: .utility) {
+            let reader = SQLiteReader(codexHome: home)
+            let all = reader.allThreadsOrNil()
+            let goals: Result<[String: GoalRecord], Error>
+            do {
+                goals = .success(try GoalReader(codexHome: home).all())
+            } catch {
+                goals = .failure(error)
+            }
+            return (all, goals)
+        }.value
+
+        if let all = snapshot.0 {
+            allThreads = all.filter { !ignored.contains($0.threadId) }
             if allReadFailed {
                 allReadFailed = false
                 appendLog("全部对话列表已恢复可读", "All-chat list is readable again")
@@ -582,11 +827,11 @@ final class AppModel: ObservableObject {
             appendLog("全部对话列表暂时不可读，保留上次结果",
                       "All-chat list temporarily unreadable; keeping the last result")
         }
-        do {
-            let goals = try goalReader.all()
+        switch snapshot.1 {
+        case .success(let goals):
             goalStatuses = goals.mapValues { $0.status }
             goalReadError = nil
-        } catch {
+        case .failure(let error):
             goalStatuses = [:]
             goalReadError = "\(error)"
         }
@@ -624,6 +869,9 @@ final class AppModel: ObservableObject {
             break
         }
         ignoredThreadIds.insert(thread.threadId)
+        cancelRecoveryObserver(thread.threadId)
+        recoveryJournal.clear(threadId: thread.threadId)
+        refreshRecoveryRecords()
         pausedThreads.removeAll { $0.threadId == thread.threadId }
         allThreads.removeAll { $0.threadId == thread.threadId }
         appendLog("已忽略「\(thread.title)」（仅本 App 隐藏，未删除 Codex 记录）",
@@ -719,6 +967,9 @@ final class AppModel: ObservableObject {
 
         ignoredThreadIds.remove(thread.threadId)
         selectedThreadIds.remove(thread.threadId)
+        cancelRecoveryObserver(thread.threadId)
+        recoveryJournal.clear(threadId: thread.threadId)
+        refreshRecoveryRecords()
         handledFailures.remove(threadId: thread.threadId)
         resumeRetries.clear(threadId: thread.threadId)
         pausedThreads.removeAll { $0.threadId == thread.threadId }
@@ -752,19 +1003,15 @@ final class AppModel: ObservableObject {
         wasLimited = limited
     }
 
-    // MARK: - 自动继续
+    // MARK: - 自动继续（原生优先）
 
     func autoContinueIfNeeded(quota: QuotaStatus? = nil) async {
+        guard !readOnly, !isFakeQuota else { return }
         guard autoContinue, !selectedThreadIds.isEmpty, !autoContinueRunning else { return }
         guard let quota = quota ?? quotaStatus, quota.canAutoResume, quotaObservationConfirmed else { return }
         guard goalReadError == nil else {
             appendLog("Goal 数据库暂时不可读，暂停自动恢复: \(goalReadError ?? "")",
                       "Goal database is unreadable; auto-resume paused")
-            return
-        }
-        guard !continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            appendLog("指令为空，跳过自动恢复（请在「指令」中填写或恢复默认）",
-                      "Command is empty; skipping auto-resume")
             return
         }
 
@@ -778,7 +1025,7 @@ final class AppModel: ObservableObject {
         }
 
         await reconcileOutstandingAttempts()
-        refreshPausedThreads()
+        await refreshPausedThreadsAsync()
 
         for paused in selectedTargets(onlyUsageLimited: true) {
             if Task.isCancelled || generation != automationGeneration || !autoContinue {
@@ -791,53 +1038,85 @@ final class AppModel: ObservableObject {
             if handledFailures.contains(threadId: paused.threadId, failedTurnId: failedTurnId) {
                 continue
             }
-            let decision = resumeRetries.decision(threadId: paused.threadId, failedTurnId: failedTurnId)
-            switch decision {
-            case .wait:
-                continue
-            case .exhausted:
-                if resumeRetries.markExhaustedNotified(threadId: paused.threadId, failedTurnId: failedTurnId) {
-                    notify(title: "Codex 自动恢复已停止",
-                           body: "「\(paused.title)」已用完首次发送和 \(ResumeRetryTracker.maxRetries) 次重试，仍未确认成功。")
-                }
-                continue
-            case .ready(let attempt):
-                guard let stillFailed = reader.isLatestQuotaFailure(
-                    threadId: paused.threadId, failedTurnId: failedTurnId
-                ) else {
-                    appendLog("无法读取「\(paused.title)」的最新状态，暂停自动恢复",
-                              "Cannot read latest state for \(paused.title); auto-resume paused")
-                    continue
-                }
-                if !stillFailed {
-                    handledFailures.record(threadId: paused.threadId, failedTurnId: failedTurnId)
-                    resumeRetries.clear(threadId: paused.threadId, failedTurnId: failedTurnId)
-                    appendLog("「\(paused.title)」已离开额度失败状态，跳过",
-                              "\(paused.title) is no longer quota-failed; skipping")
-                    continue
-                }
-                if attempt > 1 {
-                    appendLog("「\(paused.title)」重试 \(attempt - 1)/\(ResumeRetryTracker.maxRetries)",
-                              "Retry \(attempt - 1)/\(ResumeRetryTracker.maxRetries) for \(paused.title)")
-                }
-                await runOne(paused: paused, failedTurnId: failedTurnId, auto: true)
+            if recoveryObservers[paused.threadId] != nil { continue }
+            if let until = draftCooldowns[paused.threadId], Date() < until { continue }
+
+            if let stale = recoveryJournal.record(threadId: paused.threadId),
+               stale.failedTurnId != failedTurnId {
+                // 同一线程出现了新的额度失败轮次；旧记录不再适用。
+                recoveryJournal.pruneThread(threadId: paused.threadId, keeping: failedTurnId)
             }
+            if let record = recoveryJournal.record(threadId: paused.threadId),
+               record.failedTurnId == failedTurnId {
+                switch record.phase {
+                case .delivering, .awaitingReceipt, .runningOurs, .nativeRunning,
+                     .turnFinished, .goalCompleted, .needsHuman, .stopped:
+                    continue
+                case .failed:
+                    switch resumeRetries.decision(threadId: paused.threadId,
+                                                  failedTurnId: failedTurnId) {
+                    case .wait:
+                        continue
+                    case .exhausted:
+                        if resumeRetries.markExhaustedNotified(
+                            threadId: paused.threadId, failedTurnId: failedTurnId
+                        ) {
+                            notify(title: "Codex 自动恢复已停止",
+                                   body: "「\(paused.title)」连续 \(ResumeRetryTracker.maxAttempts) 次未能完成恢复，已停止自动重试。")
+                        }
+                        continue
+                    case .ready(let attempt):
+                        if attempt > 1 {
+                            appendLog("「\(paused.title)」重试 \(attempt - 1)/\(ResumeRetryTracker.maxRetries)",
+                                      "Retry \(attempt - 1)/\(ResumeRetryTracker.maxRetries) for \(paused.title)")
+                        }
+                    }
+                case .waitingQuota, .quotaConfirming, .observingNative, .goalActivated, .blocked:
+                    // 重新评估；条件可能已经解除，或重启后 observer 任务不存在。
+                    break
+                }
+            }
+
+            let signals = await recoverySignals(for: paused, failedTurnId: failedTurnId,
+                                                intent: .automatic)
+            let plan = RecoveryPolicy.plan(signals)
+            await execute(plan, for: paused, failedTurnId: failedTurnId,
+                          auto: true, signals: signals)
         }
     }
 
-    /// 手动立即继续：对所有勾选的对话（暂停 + 全部）执行继续。
-    /// 用户显式点击即授权，不受额度 gate 限制；但仍遵守 Goal/锁屏/回执安全规则。
+    /// 手动「恢复所选任务」：Goal 对话走原生 Goal 恢复，普通对话发送自定义指令。
     func manualContinue() async {
+        await manualRecover(intent: .automatic)
+    }
+
+    /// 手动「发送自定义指令」：明确的新 Prompt 语义，对所选对话逐个发送。
+    func manualSendPrompt() async {
+        await manualRecover(intent: .sendPrompt)
+    }
+
+    private func manualRecover(intent: RecoveryIntent) async {
+        guard !readOnly, !isFakeQuota else {
+            appendLog("截图模式：不执行真实恢复/发送", "Screenshot mode: no real recovery or send")
+            return
+        }
         guard !isWorking, !autoContinueRunning else {
             appendLog("已有恢复操作在进行，忽略重复点击", "Recovery already running; ignoring duplicate click")
             return
         }
-        guard !continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard let quota = quotaStatus, quota.canAutoResume else {
+            appendLog("额度尚未恢复，未发送（手动操作同样遵守额度许可）",
+                      "Quota is not available; nothing was sent (manual actions respect the quota gate)")
+            notify(title: "CodexReset", body: "额度尚未恢复，未发送。恢复后可再试。")
+            return
+        }
+        if intent == .sendPrompt,
+           continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             appendLog("指令为空，未发送", "Command is empty; nothing was sent")
             notify(title: "CodexReset", body: "指令为空，未发送。请填写指令或点「恢复默认」。")
             return
         }
-        refreshPausedThreads()
+        await refreshPausedThreadsAsync()
         let targets = selectedTargets()
         guard !targets.isEmpty else {
             appendLog("没有勾选的对话", "No chats selected")
@@ -850,59 +1129,253 @@ final class AppModel: ObservableObject {
         for paused in targets {
             if Task.isCancelled || generation != automationGeneration { break }
             guard selectedThreadIds.contains(paused.threadId) else { continue }
-            await runOne(paused: paused, failedTurnId: paused.failedTurnId, auto: false)
+            // 用户显式操作：解除草稿退避，立即重新评估。
+            draftCooldowns.removeValue(forKey: paused.threadId)
+            let failedTurnId = paused.failedTurnId ?? ""
+            if intent == .sendPrompt {
+                await sendPrompt(paused, failedTurnId: failedTurnId,
+                                 intent: .sendPrompt, auto: false)
+                continue
+            }
+            let signals = await recoverySignals(for: paused, failedTurnId: failedTurnId,
+                                                intent: .automatic)
+            let plan = RecoveryPolicy.plan(signals)
+            await execute(plan, for: paused, failedTurnId: failedTurnId,
+                          auto: false, signals: signals)
         }
     }
 
-    private func runOne(paused: PausedThread, failedTurnId: String?, auto: Bool) async {
+    // MARK: - 信号与执行
+
+    /// 后台读取最新 turn；返回 (turn, readable)。
+    private static func readLatestTurn(codexHome: String, threadId: String) async
+        -> (turn: TurnSnapshot?, readable: Bool) {
+        await Task.detached(priority: .utility) {
+            let reader = SQLiteReader(codexHome: codexHome)
+            switch reader.latestTurnLookup(threadId: threadId) {
+            case .found(let snapshot): return (snapshot, true)
+            case .none: return (nil, true)
+            case .unavailable: return (nil, false)
+            }
+        }.value
+    }
+
+    private static func readGoal(codexHome: String, threadId: String) async
+        -> (status: GoalStatus?, readable: Bool) {
+        await Task.detached(priority: .utility) {
+            do {
+                return (try GoalReader(codexHome: codexHome)
+                    .read(threadId: threadId)?.status, true)
+            } catch {
+                return (nil, false)
+            }
+        }.value
+    }
+
+    private func recoverySignals(for paused: PausedThread,
+                                 failedTurnId: String,
+                                 intent: RecoveryIntent) async -> RecoverySignals {
+        let lookup = await Self.readLatestTurn(codexHome: codexHome, threadId: paused.threadId)
+        // 决策必须使用最新 Goal 状态；缓存只服务于界面徽标。
+        let goal = await Self.readGoal(codexHome: codexHome, threadId: paused.threadId)
+        let owner = await engine.probeWriterOwner(client: client, threadId: paused.threadId)
+        return RecoverySignals(
+            intent: intent,
+            quotaAllowed: quotaStatus?.canAutoResume == true,
+            quotaConfirmed: quotaObservationConfirmed,
+            commandIsEmpty: continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            goalStatus: goal.status,
+            goalReadable: goal.readable,
+            latestTurn: lookup.turn,
+            latestTurnReadable: lookup.readable,
+            failedTurnId: failedTurnId.isEmpty ? nil : failedTurnId,
+            writerOwner: owner,
+            screenLocked: ScreenLockMonitor.isSessionLocked(),
+            accessibilityGranted: accessibilityAuthorized,
+            desktopRunning: manager.desktopApp != nil || CodexRuntime.discoverDesktopApp() != nil
+        )
+    }
+
+    private func execute(_ plan: RecoveryPlan,
+                         for paused: PausedThread,
+                         failedTurnId: String,
+                         auto: Bool,
+                         signals: RecoverySignals) async {
+        let threadId = paused.threadId
+        let owner = signals.writerOwner
+        switch plan {
+        case .waitForQuota:
+            journalUpdate(threadId, failedTurnId, .waitingQuota, owner: owner,
+                          note: "额度未恢复")
+        case .waitForQuotaConfirmation:
+            journalUpdate(threadId, failedTurnId, .quotaConfirming, owner: owner,
+                          note: "等待第二次额度确认")
+        case .alreadyActive(let detail):
+            noteOnce("active:\(threadId):\(signals.latestTurn?.turnId ?? "")", detail)
+            recordHandled(threadId, failedTurnId)
+            let turnId = signals.latestTurn?.turnId
+            let ownsTurn = turnId.map {
+                recoveryJournal.record(threadId: threadId)?.ourTurnIds.contains($0) ?? false
+            } ?? false
+            journalUpdate(threadId, failedTurnId,
+                          ownsTurn ? .runningOurs : .nativeRunning,
+                          owner: ownsTurn ? .ours : owner,
+                          nativeTurnId: turnId,
+                          note: ownsTurn ? "本 App 此前已投递，turn 正在执行" : detail)
+            cancelRecoveryObserver(threadId)
+            if let turn = signals.latestTurn {
+                startFollowTurnChain(threadId: threadId, failedTurnId: failedTurnId,
+                                     initial: turn, ownsTurn: ownsTurn)
+            }
+        case .alreadyMovedOn(let detail):
+            noteOnce("moved:\(threadId):\(failedTurnId)", detail)
+            recordHandled(threadId, failedTurnId)
+            journalUpdate(threadId, failedTurnId, .turnFinished, owner: owner, note: detail)
+        case .notRecoverable(let detail):
+            noteOnce("blocked:\(threadId):\(failedTurnId):\(detail)", detail)
+            recordHandled(threadId, failedTurnId)
+            journalUpdate(threadId, failedTurnId, .needsHuman, owner: owner, note: detail)
+        case .observeNative(let observation):
+            startNativeObserver(threadId: threadId, failedTurnId: failedTurnId,
+                                observation: observation)
+        case .activateGoalAndObserve(let observation):
+            journalUpdate(threadId, failedTurnId, .delivering, owner: owner,
+                          note: "通过官方接口恢复 Goal")
+            let result = await engine.activateGoalOnly(client: client, threadId: threadId)
+            switch result {
+            case .activated, .alreadyActive:
+                goalStatuses[threadId] = .active
+                journalUpdate(threadId, failedTurnId, .goalActivated, owner: owner,
+                              note: "Goal 已恢复为 active，等待当前所有者续跑")
+                startNativeObserver(threadId: threadId, failedTurnId: failedTurnId,
+                                    observation: observation)
+            case .failed(let reason):
+                journalUpdate(threadId, failedTurnId, .needsHuman, owner: owner, note: reason)
+                noteOnce("goalactfail:\(threadId):\(failedTurnId)", "Goal 恢复失败：\(reason)")
+            }
+        case .recoverGoalNatively:
+            journalUpdate(threadId, failedTurnId, .delivering, owner: owner,
+                          note: "通过官方 Goal continuation 恢复")
+            let result = await engine.startNativeGoal(
+                client: client, threadId: threadId, failedTurnId: failedTurnId
+            )
+            switch result {
+            case .started(let turnId, let detail):
+                recordHandled(threadId, failedTurnId)
+                goalStatuses[threadId] = .active
+                appendLog("「\(paused.title)」已由 Codex Goal 原生续跑（turn \(turnId)）",
+                          "\(paused.title) resumed by the native Codex Goal continuation (turn \(turnId))")
+                journalUpdate(threadId, failedTurnId, .nativeRunning, owner: .ours,
+                              nativeTurnId: turnId, note: detail)
+                startFollowTurnChain(threadId: threadId, failedTurnId: failedTurnId,
+                                     initial: TurnSnapshot(threadId: threadId, turnId: turnId,
+                                                           status: "inProgress", errorJson: nil))
+                // startNativeGoal 成功后线程仍由本 App 加载；必须监控并在空闲后释放写锁。
+                if let client {
+                    engine.monitorTurnCompletion(client: client, threadId: threadId,
+                                                 turnId: turnId)
+                }
+            case .noTurn(let reason):
+                journalUpdate(threadId, failedTurnId, .failed, owner: owner, note: reason)
+                noteOnce("goalnoturn:\(threadId):\(failedTurnId)", reason)
+                resumeRetries.recordAttempt(threadId: threadId, failedTurnId: failedTurnId)
+            case .deferred(let reason):
+                journalUpdate(threadId, failedTurnId, .observingNative, owner: owner, note: reason)
+                startNativeObserver(threadId: threadId, failedTurnId: failedTurnId,
+                                    observation: .conservative)
+            case .failed(let reason):
+                journalUpdate(threadId, failedTurnId, .failed, owner: owner, note: reason)
+                noteOnce("goalfail:\(threadId):\(failedTurnId)", "Goal 恢复失败：\(reason)")
+                resumeRetries.recordAttempt(threadId: threadId, failedTurnId: failedTurnId)
+            }
+        case .sendPromptViaServer:
+            await sendPrompt(paused, failedTurnId: failedTurnId, intent: .automatic, auto: auto)
+        case .observeThenGUIPrompt:
+            if auto {
+                startNativeObserver(threadId: threadId, failedTurnId: failedTurnId,
+                                    observation: .desktopGoal, promptAfterGrace: 30)
+            } else {
+                await sendPrompt(paused, failedTurnId: failedTurnId, intent: .sendPrompt, auto: false)
+            }
+        case .blocked(let reason):
+            // 非终态：条件解除后（填写指令、关闭草稿、授权、其他进程释放锁）
+            // 下一轮会自动重新评估，不要求用户重新勾选。
+            journalUpdate(threadId, failedTurnId, .blocked, owner: owner,
+                          note: reason.message)
+            noteOnce("block:\(threadId):\(failedTurnId):\(reason)", reason.message)
+        }
+    }
+
+    private func sendPrompt(_ paused: PausedThread,
+                            failedTurnId: String,
+                            intent: RecoveryIntent,
+                            auto: Bool) async {
         guard !continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             appendLog("指令为空，未发送：\(paused.title)", "Command is empty; not sent: \(paused.title)")
+            journalUpdate(paused.threadId, failedTurnId, .needsHuman,
+                          owner: .unknown, note: "指令为空")
             return
         }
         isWorking = true
-        appendLog("\(auto ? "自动" : "手动")继续：\(paused.title)",
-                  "\(auto ? "Auto" : "Manual") continue: \(paused.title)")
-        let outcome = await engine.continueThread(
+        let owner = await engine.probeWriterOwner(client: client, threadId: paused.threadId)
+        journalUpdate(paused.threadId, failedTurnId, .delivering, owner: owner,
+                      note: auto ? "自动发送自定义指令" : "手动发送自定义指令")
+        appendLog("\(auto ? "自动" : "手动")发送指令：\(paused.title)",
+                  "\(auto ? "Auto" : "Manual") sending prompt: \(paused.title)")
+        let outcome = await engine.continueWithPrompt(
             client: client,
             threadId: paused.threadId,
-            failedTurnId: failedTurnId,
+            failedTurnId: failedTurnId.isEmpty ? nil : failedTurnId,
             command: continueCommand,
             fallbackToGUI: true
         )
         isWorking = false
-        handleOutcome(outcome, paused: paused, failedTurnId: failedTurnId, auto: auto)
+        applyPromptOutcome(outcome, paused: paused,
+                           failedTurnId: failedTurnId.isEmpty ? nil : failedTurnId,
+                           auto: auto)
     }
 
-    private func handleOutcome(_ outcome: ResumeOutcome,
-                               paused: PausedThread,
-                               failedTurnId: String?,
-                               auto: Bool) {
+    private func applyPromptOutcome(_ outcome: ResumeOutcome,
+                                    paused: PausedThread,
+                                    failedTurnId: String?,
+                                    auto: Bool) {
         switch outcome.kind {
         case .confirmed:
             recordHandled(paused.threadId, failedTurnId)
-            switch outcome.goal {
-            case .notNeeded:
-                notify(title: "Codex 已继续", body: "已对「\(paused.title)」发送「\(continueCommand)」")
-            case .activated:
-                notify(title: "Codex 已继续并恢复 Goal", body: "「\(paused.title)」的消息与 Goal 均已确认。")
-            case .failed(let reason):
-                notify(title: "Codex 已继续，但 Goal 未恢复", body: "「\(paused.title)」\n\(reason)")
+            journalUpdate(paused.threadId, failedTurnId ?? "", .runningOurs,
+                          owner: .ours, ourTurnId: outcome.turnId,
+                          note: "CodexReset 已投递，turn 已确认")
+            if let failedTurnId, let turnId = outcome.turnId {
+                startFollowTurnChain(
+                    threadId: paused.threadId,
+                    failedTurnId: failedTurnId,
+                    initial: TurnSnapshot(threadId: paused.threadId, turnId: turnId,
+                                          status: "inProgress", errorJson: nil),
+                    ownsTurn: true
+                )
             }
+            notify(title: "Codex 已继续", body: "已对「\(paused.title)」发送「\(continueCommand)」")
         case .deliveredTurnFailed:
             recordHandled(paused.threadId, failedTurnId)
+            journalUpdate(paused.threadId, failedTurnId ?? "", .failed,
+                          owner: .ours, ourTurnId: outcome.turnId, note: outcome.detail)
             notify(title: "Codex 已收到指令，但执行未成功",
                    body: "「\(paused.title)」\n\(outcome.detail)")
         case .uncertain:
-            // 结果不确定时绝不再自动发送；保留人工“立即继续”入口。
             recordHandled(paused.threadId, failedTurnId)
+            journalUpdate(paused.threadId, failedTurnId ?? "", .failed,
+                          owner: .unknown, note: outcome.detail)
             notify(title: "Codex 发送结果未确认",
                    body: "「\(paused.title)」\n\(outcome.detail)\n已停止自动重试。请人工确认后手动继续。")
-        case .deferredLocked, .deferredBusy:
+        case .deferredLocked, .deferredBusy, .deferredDraft:
+            if outcome.kind == .deferredDraft {
+                draftCooldowns[paused.threadId] = Date().addingTimeInterval(300)
+            }
+            journalUpdate(paused.threadId, failedTurnId ?? "", .blocked,
+                          owner: .unknown, note: outcome.detail)
             appendLog("「\(paused.title)」暂缓：\(outcome.detail)",
                       "\(paused.title) deferred: \(outcome.detail)")
         case .notSent:
-            // outcome.claimed 表示引擎已在真正提交前写了持久化 claim；
-            // 未 claim 的明确未提交才在这里补记一次有界重试。
             if let failedTurnId, outcome.claimed {
                 let attempts = resumeRetries.trackedFailures.first {
                     $0.threadId == paused.threadId && $0.failedTurnId == failedTurnId
@@ -911,7 +1384,11 @@ final class AppModel: ObservableObject {
                     notify(title: "Codex 自动恢复已停止",
                            body: "「\(paused.title)」连续 \(attempts) 次未能提交，已停止自动重试。\n\(outcome.detail)")
                     recordHandled(paused.threadId, failedTurnId)
+                    journalUpdate(paused.threadId, failedTurnId, .failed,
+                                  owner: .unknown, note: outcome.detail)
                 } else {
+                    journalUpdate(paused.threadId, failedTurnId, .failed,
+                                  owner: .unknown, note: outcome.detail)
                     appendLog("「\(paused.title)」未提交，已记录 claim（\(attempts)/\(ResumeRetryTracker.maxAttempts)）：\(outcome.detail)",
                               "\(paused.title) not submitted (claim \(attempts)/\(ResumeRetryTracker.maxAttempts)): \(outcome.detail)")
                 }
@@ -919,6 +1396,8 @@ final class AppModel: ObservableObject {
                 let attempts = resumeRetries.recordAttempt(
                     threadId: paused.threadId, failedTurnId: failedTurnId
                 )
+                journalUpdate(paused.threadId, failedTurnId, .failed,
+                              owner: .unknown, note: outcome.detail)
                 if attempts >= ResumeRetryTracker.maxAttempts {
                     notify(title: "Codex 自动恢复已停止",
                            body: "「\(paused.title)」连续 \(attempts) 次未能提交，已停止自动重试。\n\(outcome.detail)")
@@ -928,13 +1407,323 @@ final class AppModel: ObservableObject {
                               "\(paused.title) not sent (attempt \(attempts)/\(ResumeRetryTracker.maxAttempts)): \(outcome.detail)")
                 }
             } else {
+                journalUpdate(paused.threadId, failedTurnId ?? "", .failed,
+                              owner: .unknown, note: outcome.detail)
                 appendLog("「\(paused.title)」未发送：\(outcome.detail)",
                           "\(paused.title) not sent: \(outcome.detail)")
             }
         case .needsHuman:
             recordHandled(paused.threadId, failedTurnId)
+            journalUpdate(paused.threadId, failedTurnId ?? "", .needsHuman,
+                          owner: .unknown, note: outcome.detail)
             notify(title: "Codex 自动恢复需要人工处理",
                    body: "「\(paused.title)」\n\(outcome.detail)")
+        }
+    }
+
+    // MARK: - 原生恢复观察
+
+    /// 观察目标线程是否出现非本 App 发起的 turn。
+    /// - 桌面端持有 Goal：只观察，给原生续跑留出窗口；
+    /// - 普通对话（promptAfterGrace）：宽限期后仍无新 turn，才进入 GUI 投递；
+    /// - 任何时刻额度再次不可用都会退出观察。
+    private func startNativeObserver(threadId: String,
+                                     failedTurnId: String,
+                                     observation: NativeObservation,
+                                     promptAfterGrace: TimeInterval? = nil) {
+        guard recoveryObservers[threadId] == nil else { return }
+        let startedAt = Date()
+        let graceDeadline = promptAfterGrace.map { startedAt.addingTimeInterval($0) }
+        let observedOwner: WriterOwner
+        switch observation {
+        case .desktopGoal: observedOwner = .desktop
+        case .otherOwner: observedOwner = .otherAgent
+        case .conservative: observedOwner = .unknown
+        }
+        journalUpdate(threadId, failedTurnId, .observingNative,
+                      owner: observedOwner,
+                      note: observation == .desktopGoal
+                        ? "等待 Codex 原生恢复（桌面端持有对话）"
+                        : "等待安全条件或原生恢复")
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let hardDeadline = startedAt.addingTimeInterval(6 * 3600)
+            while !Task.isCancelled && Date() < hardDeadline {
+                if let quota = self.quotaStatus, !quota.canAutoResume {
+                    self.journalUpdate(threadId, failedTurnId, .waitingQuota,
+                                       owner: .unknown, note: "额度再次不可用")
+                    self.recoveryObservers.removeValue(forKey: threadId)
+                    return
+                }
+                let lookup = await Self.readLatestTurn(codexHome: self.codexHome, threadId: threadId)
+                if lookup.readable, let turn = lookup.turn, turn.turnId != failedTurnId {
+                    self.recordHandled(threadId, failedTurnId)
+                    let goal = await Self.readGoal(codexHome: self.codexHome, threadId: threadId)
+                    let detail = goal.status == .complete
+                        ? "Codex 原生恢复，Goal 已报告完成"
+                        : "检测到新的 turn（非本 App 发起），判定为 Codex 原生/用户恢复"
+                    self.appendLog("「\(self.title(for: threadId))」\(detail)（turn \(turn.turnId)）",
+                                   detail + " (turn \(turn.turnId))")
+                    self.journalUpdate(threadId, failedTurnId, .nativeRunning,
+                                       owner: .unknown, nativeTurnId: turn.turnId, note: detail)
+                    await self.followTurnChain(threadId: threadId, failedTurnId: failedTurnId,
+                                               initial: turn, ownsTurn: false)
+                    self.recoveryObservers.removeValue(forKey: threadId)
+                    return
+                }
+                if let deadline = graceDeadline, Date() >= deadline {
+                    self.recoveryObservers.removeValue(forKey: threadId)
+                    await self.performPromptAfterGrace(threadId: threadId,
+                                                       failedTurnId: failedTurnId)
+                    return
+                }
+                let elapsed = Date().timeIntervalSince(startedAt)
+                let interval: UInt64
+                if elapsed < 120 { interval = 2_000_000_000 }
+                else if elapsed < 600 { interval = 10_000_000_000 }
+                else { interval = 60_000_000_000 }
+                try? await Task.sleep(nanoseconds: interval)
+            }
+            if !Task.isCancelled {
+                self.journalUpdate(threadId, failedTurnId, .needsHuman,
+                                   owner: .unknown, note: "长时间未观察到原生恢复")
+            }
+            self.recoveryObservers.removeValue(forKey: threadId)
+        }
+        recoveryObservers[threadId] = task
+    }
+
+    /// 宽限期结束：重新核对写入权，仍适合投递才发送自定义 Prompt。
+    private func performPromptAfterGrace(threadId: String, failedTurnId: String) async {
+        guard let paused = (pausedThreads + allThreads).first(where: { $0.threadId == threadId }) else {
+            return
+        }
+        let signals = await recoverySignals(for: paused,
+                                            failedTurnId: failedTurnId,
+                                            intent: .automatic)
+        guard signals.writerOwner == .desktop else {
+            await execute(RecoveryPolicy.plan(signals), for: paused,
+                          failedTurnId: failedTurnId, auto: false, signals: signals)
+            return
+        }
+        guard !signals.screenLocked else {
+            journalUpdate(threadId, failedTurnId, .needsHuman,
+                          owner: .desktop, note: BlockReason.screenLocked.message)
+            return
+        }
+        guard signals.accessibilityGranted else {
+            journalUpdate(threadId, failedTurnId, .needsHuman,
+                          owner: .desktop, note: BlockReason.accessibilityMissing.message)
+            notifyNeedAccessibility()
+            return
+        }
+        await sendPrompt(paused, failedTurnId: failedTurnId, intent: .automatic, auto: true)
+    }
+
+    /// 在后台跟随一个已检测到的 turn 链（用于启动时就已在执行的对话）。
+    private func startFollowTurnChain(threadId: String,
+                                      failedTurnId: String,
+                                      initial: TurnSnapshot,
+                                      ownsTurn: Bool = false) {
+        guard recoveryObservers[threadId] == nil else { return }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.followTurnChain(threadId: threadId,
+                                       failedTurnId: failedTurnId,
+                                       initial: initial,
+                                       ownsTurn: ownsTurn)
+            self.recoveryObservers.removeValue(forKey: threadId)
+        }
+        recoveryObservers[threadId] = task
+    }
+
+    private func cancelRecoveryObserver(_ threadId: String) {
+        recoveryObservers.removeValue(forKey: threadId)?.cancel()
+    }
+
+    /// 跟随 turn 链：Goal 可能连续启动多轮；连续 30 秒没有活动 turn 才判定本轮结束。
+    private func followTurnChain(threadId: String,
+                                 failedTurnId: String,
+                                 initial: TurnSnapshot,
+                                 ownsTurn: Bool) async {
+        var current = initial
+        var idleSince: Date?
+        let deadline = Date().addingTimeInterval(6 * 3600)
+        while !Task.isCancelled && Date() < deadline {
+            let lookup = await Self.readLatestTurn(codexHome: codexHome, threadId: threadId)
+            if lookup.readable, let turn = lookup.turn {
+                if turn.turnId != current.turnId {
+                    current = turn
+                    idleSince = nil
+                    journalUpdate(threadId, failedTurnId,
+                                  ownsTurn ? .runningOurs : .nativeRunning,
+                                  owner: ownsTurn ? .ours : .unknown,
+                                  nativeTurnId: turn.turnId,
+                                  note: ownsTurn ? "CodexReset 已发送，Codex 继续执行"
+                                                 : "Goal 继续执行下一轮")
+                } else if RecoveryPolicy.isActive(turn.status) {
+                    current = turn
+                    idleSince = nil
+                } else {
+                    current = turn
+                    if idleSince == nil { idleSince = Date() }
+                    if Date().timeIntervalSince(idleSince!) >= 30 {
+                        if current.status.lowercased() == "failed" {
+                            let quota = QuotaError.isUsageLimit(current.errorJson ?? "")
+                            if quota { goalStatuses[threadId] = .usageLimited }
+                            journalUpdate(threadId, failedTurnId,
+                                          quota ? .waitingQuota : .failed,
+                                          owner: .unknown,
+                                          note: quota
+                                            ? "额度再次耗尽，等待下一轮恢复"
+                                            : "最近一轮执行失败（非额度）")
+                            return
+                        }
+                        let goal = await Self.readGoal(codexHome: codexHome, threadId: threadId)
+                        if goal.status == .complete {
+                            goalStatuses[threadId] = .complete
+                            journalUpdate(threadId, failedTurnId, .goalCompleted,
+                                          owner: .unknown, note: "Goal 已完成")
+                        } else {
+                            journalUpdate(threadId, failedTurnId, .turnFinished,
+                                          owner: .unknown, note: "最近一轮已结束")
+                        }
+                        return
+                    }
+                }
+            }
+            // 执行中的长 turn 不需要 5 秒级刷新；空闲结算窗口才加快。
+            let interval: UInt64 = RecoveryPolicy.isActive(current.status)
+                ? 10_000_000_000 : 5_000_000_000
+            try? await Task.sleep(nanoseconds: interval)
+        }
+    }
+
+    private func journalUpdate(_ threadId: String,
+                               _ failedTurnId: String,
+                               _ phase: RecoveryPhase,
+                               owner: WriterOwner,
+                               nativeTurnId: String? = nil,
+                               ourTurnId: String? = nil,
+                               note: String? = nil) {
+        guard !failedTurnId.isEmpty else { return }
+        recoveryJournal.update(threadId: threadId,
+                               failedTurnId: failedTurnId,
+                               phase: phase,
+                               writerOwner: ownerString(owner),
+                               nativeTurnId: nativeTurnId,
+                               ourTurnId: ourTurnId,
+                               note: note)
+        refreshRecoveryRecords()
+    }
+
+    private func ownerString(_ owner: WriterOwner) -> String {
+        switch owner {
+        case .ours: return "ours"
+        case .desktop: return "desktop"
+        case .otherAgent: return "otherAgent"
+        case .none: return "none"
+        case .unknown: return "unknown"
+        }
+    }
+
+    private func noteOnce(_ key: String, _ detail: String) {
+        guard notedRecoveryStates.insert(key).inserted else { return }
+        appendLog(detail, detail)
+    }
+
+    private func title(for threadId: String) -> String {
+        (pausedThreads + allThreads).first(where: { $0.threadId == threadId })?.title
+            ?? String(threadId.prefix(8))
+    }
+
+    /// 后台刷新暂停列表（避免在主线程做 SQLite 查询）。
+    func refreshPausedThreadsAsync() async {
+        let home = codexHome
+        let paused = await Task.detached(priority: .userInitiated) {
+            SQLiteReader(codexHome: home).usageLimitedThreadsOrNil()
+        }.value
+        if let paused {
+            pausedThreads = paused.filter { !ignoredThreadIds.contains($0.threadId) }
+            if pausedReadFailed {
+                pausedReadFailed = false
+                appendLog("暂停对话列表已恢复可读", "Paused-chat list is readable again")
+            }
+        } else if !pausedReadFailed {
+            pausedReadFailed = true
+            appendLog("暂停对话列表暂时不可读，保留上次结果并在下轮重试",
+                      "Paused-chat list temporarily unreadable; keeping the last result and retrying")
+        }
+        updateIdleSleepPrevention()
+    }
+
+    /// 读取已勾选线程的最新 turn 状态，供没有恢复记录时展示「Codex 正在执行/已结束」。
+    private func refreshSelectedTurnStatusesAsync() async {
+        let selected = selectedThreadIds
+        guard !selected.isEmpty else {
+            if !liveTurnStatuses.isEmpty { liveTurnStatuses = [:] }
+            return
+        }
+        let home = codexHome
+        let statuses = await Task.detached(priority: .utility) {
+            let reader = SQLiteReader(codexHome: home)
+            var result: [String: String] = [:]
+            for threadId in selected {
+                if case .found(let turn) = reader.latestTurnLookup(threadId: threadId) {
+                    result[threadId] = turn.status
+                }
+            }
+            return result
+        }.value
+        if statuses != liveTurnStatuses {
+            liveTurnStatuses = statuses
+        }
+    }
+
+    private func refreshRecoveryRecords() {
+        var latest: [String: RecoveryRecord] = [:]
+        for record in recoveryJournal.all() {
+            if let existing = latest[record.threadId],
+               existing.updatedAt >= record.updatedAt { continue }
+            latest[record.threadId] = record
+        }
+        if latest != recoveryRecords {
+            recoveryRecords = latest
+        }
+    }
+
+    /// 应用重启/观察任务意外丢失后，核对「执行中」记录是否仍然成立。
+    /// 不发送任何消息；只把已结束的生命周期收敛为完成状态，并补建观察任务。
+    private func reconcileRecoveryRecordsAsync() async {
+        for record in recoveryRecords.values where selectedThreadIds.contains(record.threadId) {
+            guard record.phase == .nativeRunning || record.phase == .runningOurs else { continue }
+            let lookup = await Self.readLatestTurn(codexHome: codexHome, threadId: record.threadId)
+            guard lookup.readable else { continue }
+            if let turn = lookup.turn, RecoveryPolicy.isActive(turn.status) {
+                if recoveryObservers[record.threadId] == nil {
+                    startFollowTurnChain(threadId: record.threadId,
+                                         failedTurnId: record.failedTurnId,
+                                         initial: turn,
+                                         ownsTurn: record.phase == .runningOurs)
+                }
+            } else {
+                let goal = await Self.readGoal(codexHome: codexHome, threadId: record.threadId)
+                journalUpdate(record.threadId, record.failedTurnId,
+                              goal.status == .complete ? .goalCompleted : .turnFinished,
+                              owner: owner(from: record.writerOwner),
+                              note: "恢复生命周期已结束")
+            }
+        }
+    }
+
+    private func owner(from value: String) -> WriterOwner {
+        switch value {
+        case "ours": return .ours
+        case "desktop": return .desktop
+        case "otherAgent": return .otherAgent
+        case "none": return .none
+        default: return .unknown
         }
     }
 
@@ -994,8 +1783,16 @@ final class AppModel: ObservableObject {
     func stopAutomation() {
         automationGeneration += 1
         isAutomating = false
-        appendLog("已停止本轮自动继续（已在 Codex 中运行的 turn 不会被强行中断）",
-                  "Stopped this automation round (an already-running Codex turn is not interrupted)")
+        for task in recoveryObservers.values { task.cancel() }
+        recoveryObservers.removeAll()
+        for threadId in selectedThreadIds {
+            guard let record = recoveryJournal.record(threadId: threadId),
+                  !record.phase.isTerminal else { continue }
+            journalUpdate(threadId, record.failedTurnId, .stopped, owner: .unknown,
+                          note: "用户已停止自动续跑；Codex 中已运行的任务不会中断")
+        }
+        appendLog("已停止自动续跑（已在 Codex 中运行的 turn 不会被强行中断）",
+                  "Stopped automatic continuation (an already-running Codex turn is not interrupted)")
     }
 
     /// 在 Codex 桌面 app 中打开指定对话（官方深链 codex://threads/<id>）
@@ -1074,6 +1871,7 @@ final class AppModel: ObservableObject {
         let stamp = formatter.string(from: now)
         logLines.append(LogEntry(time: stamp, zh: zh, en: en))
         if logLines.count > 1000 { logLines.removeFirst(logLines.count - 1000) }
+        guard !readOnly else { return }
         do {
             try activityLogStore.append(StoredLogEntry(timestamp: now, zh: zh, en: en), now: now)
             logArchiveError = nil
