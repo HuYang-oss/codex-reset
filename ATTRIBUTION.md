@@ -2,7 +2,8 @@
 
 This repository is an independent fork maintained by
 [HuYang-oss](https://github.com/HuYang-oss), based on
-[boyso/codex-reset](https://github.com/boyso/codex-reset).
+[boyso/codex-reset](https://github.com/boyso/codex-reset). Fork modifications
+© 2026 HuYang-oss.
 
 ## Upstream
 
