@@ -241,7 +241,7 @@ struct CoreSafetyTests {
 
     @Test("Search and title normalization")
     func searchAndTitles() {
-        let thread = PausedThread(threadId: "t", title: "双 Agent 工作台", cwd: "/Users/jing/project",
+        let thread = PausedThread(threadId: "t", title: "示例工作台", cwd: "/Users/example/project",
                                   recoveryHint: nil, failedAt: 0, failedTurnId: nil)
         #expect(ThreadSearch.matches(thread, query: "工作台"))
         #expect(ThreadSearch.matches(thread, query: "PROJECT"))

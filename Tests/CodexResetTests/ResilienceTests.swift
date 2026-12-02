@@ -16,7 +16,7 @@ struct ResilienceTests {
 
     @Test("Thread IDs reject path and script metacharacters")
     func threadIDValidation() {
-        #expect(ThreadID.isValid("01a23758-07d3-72b3-aeee-8a0248129ebd"))
+        #expect(ThreadID.isValid("01a2b3c4-d5e6-7788-99aa-bbccddeeff00"))
         #expect(ThreadID.isValid("thread_123"))
         #expect(!ThreadID.isValid(""))
         #expect(!ThreadID.isValid("../thread"))

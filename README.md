@@ -12,6 +12,10 @@ command) the moment your usage is back** — so you never have to babysit the
 
 > Not an official OpenAI product. CodexReset is an independent, open-source
 > utility that only talks to the local Codex app on your own machine.
+>
+> This is [HuYang-oss's fork](https://github.com/HuYang-oss/codex-reset) of
+> [boyso/codex-reset](https://github.com/boyso/codex-reset). See
+> [ATTRIBUTION.md](ATTRIBUTION.md) for upstream, PR and fork credits.
 
 ---
 
@@ -102,7 +106,7 @@ several agents/projects at once, that's a lot of babysitting.
 ### Build
 
 ```bash
-git clone https://github.com/boyso/codex-reset.git
+git clone https://github.com/HuYang-oss/codex-reset.git
 cd codex-reset
 ./test.sh                              # Swift Testing suite
 INSTALL_DIR="$PWD/build" ./make_app.sh # build the .app with the working SDK
@@ -209,11 +213,11 @@ behavior and may break when Codex updates — please open an issue with the
 error and version. Use at your own risk; automated "继续" will consume usage in
 the normal way within your plan.
 
-## Local adaptation notes (2026-12-03)
+## Fork changes (2026-12-03)
 
-This local branch keeps the Simplified Chinese UI and native appearance. It
-integrates the verified parts of upstream PRs #3 and #4, plus targeted fixes
-from fork review:
+This fork keeps the Simplified Chinese UI and native appearance. It integrates
+the verified parts of upstream PRs #3 and #4, plus targeted fixes from fork
+review:
 
 - PR #3: latest-turn-only pause detection, per-failed-turn deduplication,
   selected-chat persistence, opt-in idle-sleep prevention, regression tests.
@@ -242,23 +246,20 @@ from fork review:
   VS Code / exec-server PIDs unchanged.
 - Process recovery: killed the app's own app-server child; it reconnected with
   a new child; quitting stopped only its own child. Other PIDs unchanged.
-- UI: light and dark panel/settings screenshots verified with real local data
-  (limited quota, 3 paused chats, one Goal badge).
-- `--gui-preflight` on the live desktop found the ChatGPT window, exactly one
-  composer, and a 22-character unsent draft; it reported
-  `wouldRefuseDraft=true` without clicking or typing. This verifies the GUI
-  safety gate, not GUI delivery.
-- Targeted real-keyboard test on the isolated test app (identical binary,
-  `CGEvent.postToPid` so events cannot reach production/ChatGPT):
+- UI: light and dark panel/settings screenshots verified with quota-limited
+  and normal states.
+- `--gui-preflight` found the ChatGPT window and exactly one composer; on a
+  non-empty draft it reported `wouldRefuseDraft=true` without clicking or
+  typing. This verifies the GUI safety gate, not GUI delivery.
+- Targeted real-keyboard test on an isolated test app (identical binary,
+  `CGEvent.postToPid` so events cannot reach another app):
   multi-line editor passed ⌘A/C/V/X/Z, ⇧⌘Z, Enter-newline, multi-line paste,
   Chinese text insertion, auto-save, Clear/Reset and relaunch restore; search
   field passed the same standard shortcuts. 12-line paste grew the editor to
   the 132 pt cap (internal scroll).
-- Installed build (2026-12-03 01:50): launchd PID 35452 with its own stdio
-  app-server PID 35467; quota reads succeed; selected chat count remained 1;
-  command was empty at install and remains empty (not overwritten); empty
-  command now blocks sending. Final install preserved the pre-editor
-  `config.toml` hash (`61b864…`); CodexReset has no config-writing path.
+- Installed verification: launchd starts the app, quota reads succeed, checked
+  chats and command persist across replacement, and an empty command blocks
+  sending. CodexReset has no `config.toml`-writing path.
 - **Not yet live-verified:** an actual quota reset resuming a real task; GUI
   fallback delivery to a real disposable chat; lock-screen deferral on a real
   lock; weekly reset; multi-day resource use.
@@ -278,21 +279,25 @@ from fork review:
   the composer; live validation on a disposable chat is required.
 - Automatic screen-lock prevention is intentionally not implemented. The app
   only detects locks and defers GUI input.
-- Replacing an ad-hoc-signed build can invalidate its Accessibility grant. The
-  final build currently shows Accessibility as not granted; re-grant it from
-  the panel if GUI fallback is needed. A stable local signing certificate would
-  avoid repeated re-grants but is not enabled by default.
+- Replacing an ad-hoc-signed build can invalidate its Accessibility grant.
+  Re-grant it from the panel if GUI fallback is needed. A stable local signing
+  certificate would avoid repeated re-grants but is not enabled by default.
 - An empty command is deliberately not sent; use the multi-line editor's
   “Reset” button to restore the localized default (`继续` / `Continue`).
-- Rollback: keep the pre-install `/Applications/CodexReset.app` backup and the
-  original LaunchAgent state; the pre-editor 1.0.1 backup and rollback script
-  are also retained in `backup/`.
+- Rollback: keep a copy of the previous app and LaunchAgent before replacing;
+  ad-hoc re-signing may require re-granting Accessibility.
 - launchd may not have the same login-keychain access as a terminal launch.
   When `~/.codex/auth.json` exists, the private app-server is started with
   `-c cli_auth_credentials_store="file"` (process argument only; no
   `config.toml` change). This is required for quota reads under LaunchAgent on
-  the tested Mac.
+  the tested configuration.
+
+## Credits
+
+CodexReset is based on [boyso/codex-reset](https://github.com/boyso/codex-reset)
+(MIT, © 2026 BOYSO). This fork also credits the upstream PR authors and the
+reviewed forks/projects listed in [ATTRIBUTION.md](ATTRIBUTION.md).
 
 ## License
 
-[MIT](LICENSE) © 2026 BOYSO
+[MIT](LICENSE) © 2026 BOYSO; fork modifications © 2026 HuYang-oss.
