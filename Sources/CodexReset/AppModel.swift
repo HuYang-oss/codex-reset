@@ -723,11 +723,14 @@ final class AppModel: ObservableObject {
     /// 检测 5 小时窗口重置：resetsAt 变化即记录一个新窗口点
     private func trackWindowReset(_ rl: AccountRateLimits) {
         guard !readOnly else { return }
-        guard let primary = rl.rateLimits.primary, let resetsAt = primary.resetsAt else { return }
-        guard lastResetsAt != resetsAt else { return }
+        guard let window = MenuQuotaWindow.fiveHours.window(in: rl.rateLimits),
+              window.displayRemainingPercent != nil,
+              let resetsAt = window.resetsAt,
+              TimeInterval(resetsAt) > Date().timeIntervalSince1970,
+              resetsAt != lastResetsAt else { return }
         // 5 小时窗口起点 = 下次重置时间 - 5h
         let windowStart = resetsAt - 5 * 3600
-        appendResetEvent(windowStart: windowStart, nextResetAt: resetsAt, usedPercent: Double(primary.usedPercent))
+        appendResetEvent(windowStart: windowStart, nextResetAt: resetsAt, usedPercent: Double(window.usedPercent))
         lastResetsAt = resetsAt
     }
 
@@ -766,6 +769,7 @@ final class AppModel: ObservableObject {
     }
 
     private func saveResetHistory() {
+        guard !readOnly else { return }
         if let data = try? JSONEncoder().encode(resetHistory) {
             UserDefaults.standard.set(data, forKey: "usageResetHistory")
         }

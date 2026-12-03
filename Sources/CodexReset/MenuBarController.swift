@@ -274,6 +274,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
               let window = button.window,
               let menuTop = NSScreen.screens.first?.frame.maxY else { return }
         let bounds = window.convertToScreen(button.convert(button.bounds, to: nil))
+        print("STATUS_ITEM_DISPLAY \(model.menuQuotaWindow.rawValue) \(button.title)")
         print("STATUS_ITEM_FRAME \(bounds.minX) \(menuTop - bounds.maxY) \(bounds.width) \(bounds.height)")
         fflush(stdout)
     }

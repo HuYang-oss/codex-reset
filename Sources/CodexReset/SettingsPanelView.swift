@@ -28,13 +28,13 @@ struct SettingsPanelView: View {
         VStack(spacing: 0) {
             Picker(L("设置类别", "Settings category"), selection: $page) {
                 Text(L("通用", "General")).tag(Page.general)
-                Text(L("续跑指令", "Recovery Prompt")).tag(Page.prompt)
-                Text(L("用量记录", "Usage History")).tag(Page.usage)
+                Text(L("续跑指令", "Prompt")).tag(Page.prompt)
+                Text(L("用量记录", "Usage")).tag(Page.usage)
                 Text(L("诊断", "Diagnostics")).tag(Page.diagnostics)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .fixedSize()
+            .frame(maxWidth: 440)
             .padding(.horizontal, RestDesign.inset)
             .padding(.vertical, 12)
 
@@ -207,8 +207,7 @@ struct SettingsPanelView: View {
                             Text(L("\(shortDate(event.windowStart)) 窗口开始",
                                    "\(shortDate(event.windowStart)) window start"))
                                 .font(RestDesign.body)
-                            Text(L("下次重置 \(shortDate(event.nextResetAt)) · 记录时用量 \(Int(event.usedPercent))%",
-                                   "Next reset \(shortDate(event.nextResetAt)) · \(Int(event.usedPercent))% used"))
+                            Text(historyDetail(event))
                                 .font(RestDesign.detail)
                                 .foregroundStyle(.secondary)
                         }
@@ -341,6 +340,16 @@ struct SettingsPanelView: View {
 
     private var commandIsEmpty: Bool {
         model.continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func historyDetail(_ event: UsageResetEvent) -> String {
+        let date = shortDate(event.nextResetAt)
+        guard (0...100).contains(event.usedPercent) else {
+            return L("下次重置 \(date) · 用量未知", "Next reset \(date) · Usage unavailable")
+        }
+        let used = Int(event.usedPercent)
+        return L("下次重置 \(date) · 记录时用量 \(used)%",
+                 "Next reset \(date) · \(used)% used")
     }
 
     private func shortDate(_ date: Date) -> String {

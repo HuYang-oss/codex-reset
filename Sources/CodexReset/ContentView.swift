@@ -101,7 +101,9 @@ struct ContentView: View {
         switch guardian {
         case .connecting: return "ellipsis.circle"
         case .disconnected: return "wifi.slash"
-        case .idle: return hasSelection ? "checkmark.circle" : "circle.dashed"
+        case .idle:
+            guard hasSelection else { return "circle.dashed" }
+            return model.quotaStatus?.canAutoResume == true ? "checkmark.circle" : "questionmark.circle"
         case .waitingQuota: return "hourglass"
         case .watching: return "eye"
         case .running: return "bolt.fill"
@@ -412,7 +414,9 @@ struct ContentView: View {
         default: break
         }
         if model.quotaStatus?.canAutoResume != true {
-            return L("等待额度恢复", "Waiting for quota")
+            return model.quotaStatus?.isLimited == true
+                ? L("等待额度恢复", "Waiting for quota")
+                : L("等待确认额度", "Confirming quota")
         }
         if selectedOrdinaryCount > 0 && commandIsEmpty {
             return L("请先填写指令", "Enter a prompt first")
