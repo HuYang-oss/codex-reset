@@ -32,9 +32,9 @@ enum AppMainMenu {
 
         // Application menu
         let appItem = NSMenuItem()
-        appItem.title = L("CodexReset", "CodexReset")
-        let appMenu = NSMenu(title: L("CodexReset", "CodexReset"))
-        appMenu.addItem(withTitle: L("关于 CodexReset", "About CodexReset"),
+        appItem.title = "Codex Rest"
+        let appMenu = NSMenu(title: "Codex Rest")
+        appMenu.addItem(withTitle: L("关于 Codex Rest", "About Codex Rest"),
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                         keyEquivalent: "")
         appMenu.addItem(.separator())
@@ -45,7 +45,7 @@ enum AppMainMenu {
         )
         settingsItem.target = actionTarget
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: L("隐藏 CodexReset", "Hide CodexReset"),
+        appMenu.addItem(withTitle: L("隐藏 Codex Rest", "Hide Codex Rest"),
                         action: #selector(NSApplication.hide(_:)),
                         keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: L("隐藏其他", "Hide Others"),
@@ -56,7 +56,7 @@ enum AppMainMenu {
                         action: #selector(NSApplication.unhideAllApplications(_:)),
                         keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: L("退出 CodexReset", "Quit CodexReset"),
+        appMenu.addItem(withTitle: L("退出 Codex Rest", "Quit Codex Rest"),
                         action: #selector(NSApplication.terminate(_:)),
                         keyEquivalent: "q")
         appItem.submenu = appMenu

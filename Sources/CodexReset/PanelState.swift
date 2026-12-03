@@ -23,20 +23,20 @@ final class PanelState: ObservableObject {
 
 /// 面板尺寸只由路由和已选任务数决定，避免 SwiftUI 反复测量后产生跳动。
 enum PanelLayout {
-    static let width: CGFloat = 344
+    static let width: CGFloat = 400
 
     static func height(route: PanelState.Route,
                        selectedCount: Int,
                        screenHeight: CGFloat) -> CGFloat {
-        let available = max(220, screenHeight - 88)
+        let available = max(120, screenHeight - 88)
 
         switch route {
         case .chooser:
-            return min(360, available)
+            return min(448, available)
         case .overview:
             let rows = min(max(selectedCount, 0), 4)
-            let content: CGFloat = rows == 0 ? 156 : 185 + CGFloat(rows) * 37
-            return min(content, min(430, available))
+            let content: CGFloat = rows == 0 ? 186 : 207 + CGFloat(rows) * RestDesign.taskRow
+            return min(content, min(460, available))
         }
     }
 }

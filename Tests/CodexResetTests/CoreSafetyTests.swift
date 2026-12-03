@@ -96,6 +96,68 @@ struct CoreSafetyTests {
         #expect(QuotaStatus(extraBucket).isLimited)
     }
 
+    @Test("Menu bar defaults to the 5-hour quota and keeps distinct windows")
+    func menuQuotaWindow() throws {
+        let limits = try decodeQuota("""
+        {"rateLimits":{"primary":{"usedPercent": 45},"secondary":{"usedPercent": 30}}}
+        """).rateLimits
+        #expect(MenuQuotaWindow(preference: nil) == .fiveHours)
+        #expect(MenuQuotaWindow(preference: "legacy") == .fiveHours)
+        #expect(MenuQuotaWindow(preference: nil).remainingPercent(in: limits) == 55)
+        #expect(MenuQuotaWindow(preference: "weekly").remainingPercent(in: limits) == 70)
+        #expect(MenuQuotaWindow.weekly.remainingPercent(in: nil) == nil)
+
+        let swapped = try decodeQuota("""
+        {"rateLimits":{
+            "primary":{"usedPercent":30,"windowDurationMins":10080},
+            "secondary":{"usedPercent":45,"windowDurationMins":300}
+        }}
+        """).rateLimits
+        #expect(MenuQuotaWindow.fiveHours.remainingPercent(in: swapped) == 55)
+        #expect(MenuQuotaWindow.weekly.remainingPercent(in: swapped) == 70)
+
+        let missing = try decodeQuota("""
+        {"rateLimits":{"primary":{"usedPercent":45,"windowDurationMins":10080}}}
+        """).rateLimits
+        #expect(MenuQuotaWindow.fiveHours.remainingPercent(in: missing) == nil)
+        #expect(MenuQuotaWindow.weekly.remainingPercent(in: missing) == 55)
+    }
+
+    @MainActor
+    @Test("Menu quota preference round-trips through the app model")
+    func menuQuotaPreferenceRoundTrip() {
+        let key = "menuQuotaWindow"
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+
+        defaults.removeObject(forKey: key)
+        let initial = AppModel(readOnly: true)
+        #expect(initial.menuQuotaWindow == .fiveHours)
+        initial.menuQuotaWindow = .weekly
+        #expect(AppModel(readOnly: true).menuQuotaWindow == .weekly)
+    }
+
+    @Test("Malformed quota is unavailable and cannot authorize recovery")
+    func malformedQuota() throws {
+        let invalid = try decodeQuota("""
+        {"ordinaryUsageAllowed": true, "rateLimits": {
+            "primary": {"usedPercent": -100},
+            "individualLimit": {"limit": "100", "remainingPercent": -9223372036854775808,
+                                "resetsAt": 1000, "used": "100"}
+        }}
+        """)
+        let quota = QuotaStatus(invalid)
+        #expect(quota.main.primary?.displayRemainingPercent == nil)
+        #expect(!quota.canAutoResume)
+
+        let absent = try decodeQuota("""
+        {"ordinaryUsageAllowed": true, "rateLimits": {}}
+        """)
+        #expect(MenuQuotaWindow.fiveHours.remainingPercent(in: absent.rateLimits) == nil)
+        #expect(QuotaStatus(absent).canAutoResume)
+    }
+
     @Test("Goal reader maps usage_limited and rejects missing databases")
     func goalReader() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

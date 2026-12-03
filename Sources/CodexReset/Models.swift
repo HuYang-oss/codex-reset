@@ -8,6 +8,43 @@ struct RateLimitWindow: Decodable {
     let resetsAt: Int?
     /// 窗口时长（分钟）：300=5小时, 10080=1周
     let windowDurationMins: Int?
+
+    var displayRemainingPercent: Int? {
+        guard (0...100).contains(usedPercent) else { return nil }
+        return 100 - usedPercent
+    }
+}
+
+/// The status item shows one window, while recovery considers every reported limit.
+enum MenuQuotaWindow: String {
+    case fiveHours, weekly
+
+    init(preference: String?) {
+        self = preference.flatMap(Self.init(rawValue:)) ?? .fiveHours
+    }
+
+    func window(in limits: RateLimitSnapshot?) -> RateLimitWindow? {
+        guard let limits else { return nil }
+        let (preferred, alternate, duration) = switch self {
+        case .fiveHours: (limits.primary, limits.secondary, 300)
+        case .weekly: (limits.secondary, limits.primary, 10_080)
+        }
+        if preferred?.windowDurationMins == duration { return preferred }
+        if alternate?.windowDurationMins == duration { return alternate }
+        // Older snapshots may omit the duration; their positions are the fallback.
+        return preferred?.windowDurationMins == nil ? preferred : nil
+    }
+
+    func remainingPercent(in limits: RateLimitSnapshot?) -> Int? {
+        window(in: limits)?.displayRemainingPercent
+    }
+
+    var title: String {
+        switch self {
+        case .fiveHours: return L("5 小时", "5 Hours")
+        case .weekly: return L("每周", "Weekly")
+        }
+    }
 }
 
 /// 点数余额
@@ -58,6 +95,7 @@ struct QuotaStatus {
     let worstUsedPercent: Int
     let remainingPercent: Int
     let blockingResetAt: Int?
+    private let hasMalformedPercentage: Bool
 
     init(_ response: AccountRateLimits) {
         self.main = response.rateLimits
@@ -74,6 +112,7 @@ struct QuotaStatus {
 
         var worst = 0
         var resets: [Int] = []
+        var malformed = false
         var limited = response.ordinaryUsageAllowed == false
         for snapshot in all {
             if let reached = snapshot.rateLimitReachedType, reached != "none" {
@@ -81,14 +120,22 @@ struct QuotaStatus {
             }
             if snapshot.spendControlReached == true { limited = true }
             for window in [snapshot.primary, snapshot.secondary].compactMap({ $0 }) {
-                worst = max(worst, window.usedPercent)
+                if let remaining = window.displayRemainingPercent {
+                        worst = max(worst, 100 - remaining)
+                } else {
+                    malformed = true
+                }
                 if window.usedPercent >= 100 {
                     limited = true
                     if let reset = window.resetsAt { resets.append(reset) }
                 }
             }
             if let individual = snapshot.individualLimit {
-                worst = max(worst, 100 - individual.remainingPercent)
+                if (0...100).contains(individual.remainingPercent) {
+                        worst = max(worst, 100 - individual.remainingPercent)
+                } else {
+                    malformed = true
+                }
                 if individual.remainingPercent <= 0 {
                     limited = true
                     resets.append(individual.resetsAt)
@@ -99,11 +146,12 @@ struct QuotaStatus {
         self.worstUsedPercent = min(max(worst, 0), 100)
         self.remainingPercent = 100 - self.worstUsedPercent
         self.blockingResetAt = resets.max()
+        self.hasMalformedPercentage = malformed
     }
 
     /// 唯一自动恢复许可：后端明确允许且没有耗尽信号。
     var canAutoResume: Bool {
-        ordinaryUsageAllowed == true && !isLimited
+        ordinaryUsageAllowed == true && !isLimited && !hasMalformedPercentage
     }
 }
 

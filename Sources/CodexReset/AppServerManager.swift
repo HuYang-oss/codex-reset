@@ -13,7 +13,6 @@ final class AppServerManager {
     let codexHome: String
     private(set) var mode: Mode = .none
     private(set) var resolvedBinaryPath: String?
-    private(set) var resolvedBinaryVersion: String?
     private(set) var desktopApp: CodexRuntime.DesktopApp?
     private var ownTransport: StdioTransport?
 
@@ -36,7 +35,6 @@ final class AppServerManager {
             throw error
         }
         resolvedBinaryPath = runtime.path
-        resolvedBinaryVersion = runtime.version
 
         let transport = StdioTransport(binaryPath: runtime.path, codexHome: codexHome)
         let client = AppServerClient(transport: transport)

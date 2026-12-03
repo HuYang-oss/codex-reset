@@ -18,7 +18,6 @@ enum CodexRuntime {
     struct Runtime: Equatable {
         let path: String
         let source: Source
-        let version: String?
     }
 
     enum Source: String {
@@ -236,43 +235,12 @@ enum CodexRuntime {
                             home: String = NSHomeDirectory(),
                             desktopApp: DesktopApp? = nil,
                             fileManager: FileManager = .default,
-                            probeVersion: Bool = true,
                             candidatePaths: [(path: String, source: Source)]? = nil) -> Result<Runtime, DiscoveryError> {
         let candidates = candidatePaths ?? cliCandidates(environment: environment, home: home, desktopApp: desktopApp)
         let executable = candidates.first { fileManager.isExecutableFile(atPath: $0.path) }
         guard let executable else {
             return .failure(.cliNotFound(searched: candidates.map(\.path)))
         }
-        let version = probeVersion ? version(at: executable.path) : nil
-        return .success(Runtime(path: executable.path, source: executable.source, version: version))
-    }
-
-    /// 执行 `<codex> --version`，带超时，避免异常二进制挂住启动流程。
-    static func version(at path: String, timeout: TimeInterval = 5) -> String? {
-        guard FileManager.default.isExecutableFile(atPath: path) else { return nil }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: path)
-        proc.arguments = ["--version"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = pipe
-        do {
-            try proc.run()
-        } catch {
-            return nil
-        }
-        let deadline = Date().addingTimeInterval(timeout)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if proc.isRunning {
-            proc.terminate()
-            return nil
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8)?
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .first { !$0.isEmpty }
+        return .success(Runtime(path: executable.path, source: executable.source))
     }
 }

@@ -6,10 +6,10 @@
 
 - 原生 macOS 菜单栏 App（SwiftUI + AppKit，macOS 14+，本机 macOS 27 / SDK 26.5）。
 - 自有 `codex app-server` stdio 子进程；不监听端口，不修改 `~/.codex/config.toml`。
-- 版本 2.2.0（2.0.0 为恢复机制基线，2.1.0 为紧凑 UI 修订，2.2.0 为内联选择与高密度排版）；架构、恢复机制、设计系统见项目根：
+- 版本 2.3.0（2.0.0 为恢复机制基线，2.2.0 为面板内联选择基线）；架构、恢复机制、设计系统见项目根：
   - `../ARCHITECTURE.md`
   - `../reports/RECOVERY_DESIGN.md`
-  - `../notes/DESIGN_SYSTEM.md`
+  - `docs/DESIGN.md`
   - `../REQUIREMENTS.md`
 
 ## 构建与测试
@@ -17,7 +17,7 @@
 ```bash
 swift build -c release --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 ./test.sh
-CODEXRESET_LIVE_TEST=1 ./test.sh --filter LiveLockIntegration
+python3 Tests/Fixtures/run-live-regression.py
 ```
 
 - 不安装完整 Xcode；使用 Command Line Tools。
@@ -25,7 +25,9 @@ CODEXRESET_LIVE_TEST=1 ./test.sh --filter LiveLockIntegration
 
 ## 设计规则（必读）
 
-- 先读 `../notes/DESIGN_SYSTEM.md` 和项目级 Skill：
+- 涉及界面时调用项目级 `codex-rest-native-design`。视觉证据和恢复入口在 `../reports/product-refresh/PROGRESS.md`。
+
+- 先读 `docs/DESIGN.md` 和项目级 Skill：
   - `../skills/apple-liquid-glass/SKILL.md`
   - `../skills/apple-motion-feel/SKILL.md`
 - 系统优先、删除优先：Popover 使用系统 Liquid Glass，内容层不用 `.glassEffect`；颜色用系统语义色；橙色只做警告；主操作用系统 prominent 按钮。

@@ -65,13 +65,13 @@ struct CodexRuntimeTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let executable = root.appendingPathComponent("codex")
-        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+        // Starting the candidate during discovery would create this file.
+        try Data("#!/bin/sh\ntouch \"$0.opened\"\n".utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
 
         let result = CodexRuntime.discoverCLI(
             environment: ["PATH": ""],
             home: root.path,
-            probeVersion: false,
             candidatePaths: [
                 (root.appendingPathComponent("missing").path, .envOverride),
                 (executable.path, .userInstall)
@@ -81,6 +81,7 @@ struct CodexRuntimeTests {
         case .success(let runtime):
             #expect(runtime.path == executable.path)
             #expect(runtime.source == .userInstall)
+            #expect(!FileManager.default.fileExists(atPath: executable.path + ".opened"))
         case .failure(let error):
             Issue.record("Expected discovery to succeed: \(error)")
         }
@@ -96,7 +97,6 @@ struct CodexRuntimeTests {
         let result = CodexRuntime.discoverCLI(
             environment: ["PATH": ""],
             home: root.path,
-            probeVersion: false,
             candidatePaths: [(missingA, .envOverride), (missingB, .userInstall)]
         )
         switch result {
@@ -133,7 +133,8 @@ struct CodexRuntimeTests {
         let manifestData = try JSONSerialization.data(withJSONObject: manifest)
         try manifestData.write(to: cli.appendingPathComponent("codex-package.json"))
         let executable = bin.appendingPathComponent("codex")
-        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+        // Starting the candidate during discovery would create this file.
+        try Data("#!/bin/sh\ntouch \"$0.opened\"\n".utf8).write(to: executable)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         return app
     }

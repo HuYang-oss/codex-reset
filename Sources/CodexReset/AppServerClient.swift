@@ -69,14 +69,24 @@ final class AppServerClient {
     }
 
     /// 协议握手：initialize 请求 + initialized 通知
-    func initialize() async throws {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+    @discardableResult
+    func initialize() async throws -> String? {
+        let clientVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
             ?? "2.1.0"
-        _ = try await request("initialize", params: [
-            "clientInfo": ["name": "CodexReset", "version": version],
+        let result = try await request("initialize", params: [
+            "clientInfo": ["name": "CodexReset", "version": clientVersion],
             "capabilities": ["experimentalApi": true]
         ])
         try notify("initialized", params: [:])
+        // Only retain the version token from the already-bounded handshake.
+        guard let agent = result["userAgent"] as? String,
+              let product = agent.split(whereSeparator: \.isWhitespace).first,
+              let slash = product.firstIndex(of: "/") else { return nil }
+        let version = product[product.index(after: slash)...]
+        guard version.range(of: "^[0-9][0-9A-Za-z.+-]{0,63}$", options: .regularExpression) != nil else {
+            return nil
+        }
+        return String(version)
     }
 
     // MARK: - Goal

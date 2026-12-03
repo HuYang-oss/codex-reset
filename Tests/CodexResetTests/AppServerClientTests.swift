@@ -10,7 +10,7 @@ struct AppServerClientTests {
         transport.handler = { method, params, id in
             switch method {
             case "initialize":
-                return [:]
+                return ["userAgent": "codex_cli_rs/0.173.0 (Mac OS; arm64)"]
             case "thread/goal/get":
                 return ["goal": [
                     "threadId": params["threadId"] as? String ?? "",
@@ -39,7 +39,8 @@ struct AppServerClientTests {
         }
         let client = AppServerClient(transport: transport)
         try client.connect()
-        try await client.initialize()
+        let version = try await client.initialize()
+        #expect(version == "0.173.0")
 
         let goal = try await client.goal(threadId: "thread-1")
         #expect(goal?.status == "usageLimited")
@@ -58,7 +59,8 @@ struct AppServerClientTests {
         }
         let client = AppServerClient(transport: transport)
         try client.connect()
-        try await client.initialize()
+        let version = try await client.initialize()
+        #expect(version == nil)
 
         do {
             _ = try await client.request("never/responds", params: [:], timeout: 0.1)

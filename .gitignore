@@ -8,9 +8,15 @@
 *.swp
 *~
 
-# Project-level agent skills (canonical copies live outside the repo)
-.claude/
-.agents/
+# Local agent settings and inherited links stay untracked.
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/codex-rest-native-design
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/codex-rest-native-design/
 
 # Release artifacts (built locally, assets uploaded to GitHub Releases)
 dist/

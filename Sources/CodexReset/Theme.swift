@@ -115,3 +115,26 @@ struct AppPalette {
         Color(nsColor: .textBackgroundColor)
     }
 }
+
+/// Shared measurements for the popover and the Settings window.
+enum RestDesign {
+    static let inset: CGFloat = 16
+    static let section: CGFloat = 16
+    static let gap: CGFloat = 8
+    static let tight: CGFloat = 4
+    static let control: CGFloat = 28
+    static let taskRow: CGFloat = 54
+    static let radius: CGFloat = 6
+
+    static let heading = Font.system(size: 15, weight: .semibold)
+    static let sectionTitle = Font.system(size: 12, weight: .semibold)
+    static let body = Font.system(size: 13)
+    static let rowTitle = Font.system(size: 13, weight: .medium)
+    static let detail = Font.system(size: 11)
+    static let symbol = Font.system(size: 13, weight: .medium)
+    static let number = Font.system(size: 13, weight: .semibold).monospacedDigit()
+
+    static let settingsDefault = NSSize(width: 520, height: 324)
+    static let settingsMinimum = NSSize(width: 440, height: 252)
+    static let settingsContentMaximum: CGFloat = 580
+}

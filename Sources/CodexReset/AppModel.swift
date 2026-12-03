@@ -55,6 +55,9 @@ final class AppModel: ObservableObject {
             updateIdleSleepPrevention()
         }
     }
+    @Published var menuQuotaWindow: MenuQuotaWindow {
+        didSet { UserDefaults.standard.set(menuQuotaWindow.rawValue, forKey: "menuQuotaWindow") }
+    }
     /// Optional, scoped idle-sleep protection. Off until the user opts in.
     @Published var keepAwakeForSelectedTasks: Bool {
         didSet {
@@ -112,6 +115,7 @@ final class AppModel: ObservableObject {
     private var draftCooldowns: [String: Date] = [:]
     let activityLogStore = ActivityLogStore()
     private var client: AppServerClient?
+    private var connectedCLIVersion: String?
     private var timer: Timer?
     private var reconnectTimer: Timer?
     /// 面板是否可见；只有选择页需要完整对话列表。
@@ -162,6 +166,7 @@ final class AppModel: ObservableObject {
         self.selectedThreadIds = Set(UserDefaults.standard.stringArray(forKey: "selectedThreadIds") ?? [])
         self.ignoredThreadIds = Set(UserDefaults.standard.stringArray(forKey: "ignoredThreadIds") ?? [])
         self.autoContinue = UserDefaults.standard.object(forKey: "autoContinue") as? Bool ?? true
+        self.menuQuotaWindow = MenuQuotaWindow(preference: UserDefaults.standard.string(forKey: "menuQuotaWindow"))
         self.keepAwakeForSelectedTasks = UserDefaults.standard.bool(forKey: "keepAwakeForSelectedTasks")
         self.continueCommand = UserDefaults.standard.string(forKey: "continueCommand") ?? L("继续", "Continue")
         self.language = UserDefaults.standard.string(forKey: "language") ?? "system"
@@ -316,7 +321,7 @@ final class AppModel: ObservableObject {
         }
         print("mode=\(connectionMode)")
         print("cli=\(manager.resolvedBinaryPath ?? "nil")")
-        print("cliVersion=\(manager.resolvedBinaryVersion ?? "nil")")
+        print("cliVersion=\(connectedCLIVersion ?? "nil")")
         print("desktopBundle=\(manager.desktopApp?.bundleIdentifier ?? "nil") desktopVersion=\(manager.desktopApp?.version ?? "nil")")
         print("lastError=\(lastError ?? "nil")")
         if let rl = rateLimits, let quota = quotaStatus {
@@ -387,10 +392,17 @@ final class AppModel: ObservableObject {
 
     private func startOwnServerFallback() async -> Bool {
         guard !isShuttingDown else { return false }
+        connectedCLIVersion = nil
         do {
             let own = try manager.startOwnServer()
             do {
-                try await own.initialize()
+                let serverVersion = try await own.initialize()
+                guard !isShuttingDown else {
+                    own.close()
+                    manager.stopOwnServer()
+                    return false
+                }
+                connectedCLIVersion = serverVersion
                 own.onTransportClosed = { [weak self] _ in
                     Task { @MainActor in
                         self?.handleConnectionFailure(AppServerClient.ClientError.closed)
@@ -400,7 +412,7 @@ final class AppModel: ObservableObject {
                 connectionMode = "own-server"
                 resetReconnectState()
                 let cli = manager.resolvedBinaryPath ?? "未知"
-                let version = manager.resolvedBinaryVersion ?? "未知版本"
+                let version = serverVersion ?? "未知版本"
                 engine.desktopBundlePath = manager.desktopApp?.bundleURL.path
                 engine.desktopApp = manager.desktopApp
                 appendLog("已启动独立 app-server（CLI: \(cli)，\(version)）",
@@ -1993,7 +2005,7 @@ final class AppModel: ObservableObject {
     /// 设置面板诊断信息（不包含 objective、token 或账户 ID）。
     func diagnosticsText() -> String {
         let cli = manager.resolvedBinaryPath ?? "未知"
-        let cliVersion = manager.resolvedBinaryVersion ?? "未知"
+        let cliVersion = connectedCLIVersion ?? "未知"
         let appBundle = manager.desktopApp?.bundleIdentifier ?? "未发现"
         let appVersion = manager.desktopApp?.version ?? "未知"
         let goal = goalReadError == nil ? "\(goalStatuses.count) 个" : "不可读"

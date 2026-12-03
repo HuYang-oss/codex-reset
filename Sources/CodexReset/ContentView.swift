@@ -51,18 +51,15 @@ struct ContentView: View {
     private var overview: some View {
         VStack(spacing: 0) {
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: RestDesign.section) {
                     statusHeader
                     quotaStrip
-                        .padding(.top, 9)
                     if hasSelection {
                         tasksSection
-                            .padding(.top, 10)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 9)
+                .padding(.horizontal, RestDesign.inset)
+                .padding(.vertical, 12)
             }
             footer
         }
@@ -71,21 +68,20 @@ struct ContentView: View {
     // MARK: - Status
 
     private var statusHeader: some View {
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .center, spacing: RestDesign.gap) {
             Image(systemName: statusSymbol)
-                .font(.system(size: 12, weight: .semibold))
+                .font(RestDesign.symbol)
                 .foregroundStyle(palette.statusColor(for: guardian.tone))
-                .frame(width: 15, height: 15)
+                .frame(width: 18, height: 18)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(heroTitle)
-                    .font(.system(size: 14, weight: .semibold))
-                    .lineLimit(1)
+                    .font(RestDesign.heading)
                 Text(heroDetail)
-                    .font(.system(size: 10.5))
+                    .font(RestDesign.detail)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Spacer(minLength: 8)
@@ -126,15 +122,17 @@ struct ContentView: View {
                     ? L("额度受限", "Quota limited")
                     : L("尚未选择任务", "No tasks selected")
             }
-            return L("准备就绪", "Ready")
+            return model.quotaStatus?.canAutoResume == true
+                ? L("准备就绪", "Ready")
+                : L("等待确认额度", "Waiting to confirm quota")
         case .waitingQuota:
             return L("等待额度恢复", "Waiting for quota")
         case .watching(let count):
-            return L("正在守护 \(count) 个任务", "Watching \(count) tasks")
+            return L("正在守护 \(count) 个任务", count == 1 ? "Watching 1 task" : "Watching \(count) tasks")
         case .running(let count):
-            return L("正在恢复 \(count) 个任务", "Recovering \(count) tasks")
+            return L("\(count) 个任务运行中", count == 1 ? "1 task running" : "\(count) tasks running")
         case .needsAttention(let count):
-            return L("\(count) 个任务需要处理", "\(count) tasks need attention")
+            return L("\(count) 个任务需要处理", count == 1 ? "1 task needs attention" : "\(count) tasks need attention")
         case .stopped:
             return L("自动续跑已停止", "Auto-continue stopped")
         }
@@ -145,22 +143,28 @@ struct ContentView: View {
         case .connecting:
             return L("正在启动本地 app-server", "Starting the local app-server")
         case .disconnected:
-            return L("恢复连接后会自动重试", "It retries automatically after reconnecting")
+            return L("恢复连接后会自动重试", "The connection retries automatically")
         case .idle:
             if !hasSelection {
-                return L("选择对话，额度恢复后自动继续", "Choose chats to continue after reset")
+                return L("选择需要持续跟进的 Codex 对话", "Choose the Codex chats you want to watch")
             }
-            return model.quotaStatus?.canAutoResume == true
-                ? L("额度可用 · 可立即恢复", "Quota available · ready to recover")
-                : L("额度恢复后自动继续", "Continues automatically after reset")
+            if model.quotaStatus?.canAutoResume == true {
+                return L("额度可用", "Quota available")
+            }
+            return model.autoContinue
+                ? L("额度确认后才会续跑", "Recovery starts after quota is confirmed")
+                : L("自动续跑已关闭", "Auto-continue is off")
         case .waitingQuota(let count, _):
-            return L("\(count) 个任务等待 · 恢复后自动继续",
-                     "\(count) tasks waiting · auto-continues after reset")
+            if model.autoContinue {
+                return L("\(count) 个任务将在额度恢复后自动续跑",
+                         count == 1 ? "1 task will resume when quota returns" : "\(count) tasks will resume when quota returns")
+            }
+            return L("\(count) 个任务等待 · 自动续跑已关闭",
+                     count == 1 ? "1 task waiting · Auto-continue is off" : "\(count) tasks waiting · Auto-continue is off")
         case .watching:
             return L("优先等待 Codex 原生续跑", "Waiting for Codex to resume natively")
-        case .running(let count):
-            return L("\(count) 个任务进行中 · 不会重复发送",
-                     "\(count) tasks running · nothing is resent")
+        case .running:
+            return L("正在监测任务进度", "Monitoring task progress")
         case .needsAttention:
             return L("打开 Codex 查看并处理", "Open Codex to review and resolve")
         case .stopped:
@@ -178,51 +182,66 @@ struct ContentView: View {
     // MARK: - Quota
 
     private var quotaStrip: some View {
-        Group {
+        VStack(alignment: .leading, spacing: RestDesign.gap) {
+            HStack {
+                Text(L("剩余额度", "Quota remaining"))
+                    .font(RestDesign.sectionTitle)
+                Spacer()
+                if model.rateLimits != nil, case .disconnected = guardian {
+                    Text(L("上次读取", "Last known"))
+                        .font(RestDesign.detail)
+                        .foregroundStyle(.secondary)
+                }
+            }
             if let limits = model.rateLimits {
-                HStack(alignment: .center, spacing: 10) {
-                    quotaMetric(title: L("5 小时", "5 hours"),
-                                window: limits.rateLimits.primary)
-                    Rectangle()
-                        .fill(palette.divider)
-                        .frame(width: 1, height: 20)
-                        .accessibilityHidden(true)
-                    quotaMetric(title: L("每周", "Week"),
-                                window: limits.rateLimits.secondary)
+                HStack(alignment: .top, spacing: RestDesign.section) {
+                    quotaMetric(title: L("5 小时", "5 hours"), window: MenuQuotaWindow.fiveHours.window(in: limits.rateLimits))
+                    quotaMetric(title: L("每周", "Week"), window: MenuQuotaWindow.weekly.window(in: limits.rateLimits))
                 }
             } else {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text(L("正在读取额度…", "Reading quota…"))
-                        .font(.system(size: 10.5))
+                HStack(spacing: RestDesign.gap) {
+                    if case .connecting = guardian {
+                        ProgressView().controlSize(.mini).accessibilityHidden(true)
+                    }
+                    Text(quotaUnavailableText)
+                        .font(RestDesign.detail)
                         .foregroundStyle(.secondary)
-                    Spacer()
                 }
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quinary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private var quotaUnavailableText: String {
+        switch guardian {
+        case .connecting: return L("等待连接…", "Waiting for connection…")
+        case .disconnected: return L("重新连接后更新", "Updates after reconnecting")
+        default:
+            return model.lastError == nil
+                ? L("正在读取…", "Reading…")
+                : L("暂时无法读取额度", "Quota currently unavailable")
+        }
     }
 
     private func quotaMetric(title: String, window: RateLimitWindow?) -> some View {
-        let remaining = window.map { max(0, min(100, 100 - $0.usedPercent)) }
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
+        let remaining = window?.displayRemainingPercent
+        return VStack(alignment: .leading, spacing: RestDesign.tight) {
+            HStack(alignment: .firstTextBaseline) {
                 Text(title)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(RestDesign.detail)
                     .foregroundStyle(.secondary)
-                Spacer(minLength: 4)
+                Spacer(minLength: RestDesign.tight)
                 Text(remaining.map { "\($0)%" } ?? "—")
-                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
+                    .font(RestDesign.number)
                     .contentTransition(.numericText())
                     .animation(reduceMotion ? nil : Motion.state(reduceMotion: false),
                                value: remaining)
             }
             quotaBar(remaining: remaining ?? 0)
+            Text(remaining == nil ? L("暂无数据", "Unavailable") : resetDescription(window?.resetsAt))
+                .font(RestDesign.detail)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .help(quotaHelp(title: title, remaining: remaining, window: window))
@@ -254,52 +273,49 @@ struct ContentView: View {
     private func resetDescription(_ timestamp: Int?) -> String {
         guard let timestamp else { return L("重置时间未知", "Reset time unknown") }
         let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
-        return L("\(date.formatted(date: .abbreviated, time: .shortened)) 重置",
-                 "resets \(date.formatted(date: .abbreviated, time: .shortened))")
+        guard date > .now else { return L("等待额度更新", "Awaiting quota update") }
+        let locale: Locale
+        switch LanguageSetting.current {
+        case .zh: locale = Locale(identifier: "zh_Hans")
+        case .en: locale = Locale(identifier: "en_US")
+        case .system: locale = .current
+        }
+        let time = date.formatted(.dateTime.hour().minute().locale(locale))
+        let day = date.formatted(.dateTime.month(.abbreviated).day().locale(locale))
+        if Calendar.current.isDateInToday(date) {
+            return L("重置于 \(time)", "Resets \(time)")
+        }
+        return L("\(day) \(time) 重置", "Resets \(day) \(time)")
     }
 
     // MARK: - Tasks
 
     private var tasksSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Text(L("守护任务", "Watched"))
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: RestDesign.tight) {
+            HStack(spacing: RestDesign.gap) {
+                Text(L("守护任务", "Watched chats"))
+                    .font(RestDesign.sectionTitle)
                 Text("\(selectedThreadIdsCount)")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.tertiary)
+                    .font(RestDesign.detail.monospacedDigit())
+                    .foregroundStyle(.secondary)
                 Spacer()
-                Button {
+                Button(L("选择对话…", "Choose Chats…")) {
                     panelState.showChooser()
-                } label: {
-                    Text(L("编辑", "Edit"))
-                        .font(.system(size: 10.5))
-                        .frame(minHeight: 18)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(palette.accent)
-                .accessibilityHint(Text(L("在同一面板中选择或取消守护任务",
-                                          "Choose or remove watched chats in this panel")))
+                .controlSize(.small)
+                .accessibilityHint(Text(L("选择要守护的对话", "Choose which chats to watch")))
             }
 
             if selectedItems.isEmpty {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
-                    Text(L("正在读取已选对话…", "Reading selected chats…"))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                }
-                .padding(.horizontal, 9)
-                .frame(height: 34)
-                .background(.quinary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text(L("暂时无法显示所选对话", "Selected chats are currently unavailable"))
+                    .font(RestDesign.detail)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, RestDesign.gap)
             } else {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(selectedItems.enumerated()),
                             id: \.element.thread.threadId) { index, item in
+                        if index > 0 { Divider().padding(.leading, 24) }
                         OverviewTaskRow(
                             thread: item.thread,
                             presentation: item.presentation,
@@ -307,109 +323,74 @@ struct ContentView: View {
                             onOpen: { model.openInCodex(threadId: item.thread.threadId) },
                             onStopWatching: { model.selectedThreadIds.remove(item.thread.threadId) }
                         )
-                        if index < selectedItems.count - 1 {
-                            Divider()
-                                .overlay(palette.divider)
-                                .padding(.leading, 8)
-                        }
                     }
                 }
-                .background(.quinary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
     }
-
-    // MARK: - Footer
 
     private var footer: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Text(L("自动续跑", "Auto-continue"))
-                    .font(.system(size: 11))
-                Toggle("", isOn: $model.autoContinue)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .accessibilityLabel(Text(L("自动续跑", "Auto-continue")))
-                    .accessibilityValue(Text(model.autoContinue ? L("开启", "On") : L("关闭", "Off")))
-                    .help(autoContinueHelp)
-                Spacer(minLength: 8)
-
-                Button(action: primaryAction) {
-                    HStack(spacing: 5) {
-                        if isBusy {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(.white)
-                                .accessibilityHidden(true)
-                        } else {
-                            Image(systemName: hasSelection ? "play.fill" : "person.2")
-                                .font(.system(size: 10, weight: .semibold))
-                                .accessibilityHidden(true)
-                        }
-                        Text(primaryTitle)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .frame(minWidth: 118, minHeight: 26)
+        HStack(spacing: RestDesign.gap) {
+            if let onOpenSettings {
+                Button(action: onOpenSettings) {
+                    Image(systemName: "gearshape")
+                        .font(RestDesign.symbol)
+                        .frame(width: RestDesign.control, height: RestDesign.control)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-                .disabled(primaryDisabled)
-                .accessibilityHint(Text(primaryHint))
-                .help(primaryHint)
+                .buttonStyle(.borderless)
+                .accessibilityLabel(Text(L("设置", "Settings")))
+                .help(L("设置（⌘,）", "Settings (⌘,)"))
             }
-
-            HStack(spacing: 12) {
-                if isBusy {
-                    footerLink(L("停止", "Stop"), icon: "stop.circle") {
-                        model.stopAutomation()
-                    }
-                    .help(L("停止自动续跑；不中断 Codex 中已运行的任务",
-                            "Stop auto-continue; a running Codex task is not interrupted"))
-                } else if hasSelection {
-                    footerLink(L("发送指令", "Send prompt"), icon: "paperplane") {
+            Menu {
+                if hasSelection && !isBusy {
+                    Button {
                         showingSendPromptConfirmation = true
+                    } label: {
+                        Label(L("发送自定义指令…", "Send Custom Prompt…"), systemImage: "paperplane")
                     }
-                    .disabled(selectedItems.isEmpty)
+                    .disabled(selectedItems.isEmpty || commandIsEmpty)
                 }
-
-                if let onOpenSettings {
-                    footerLink(L("设置", "Settings"), icon: "gearshape") {
-                        onOpenSettings()
-                    }
+                if hasSelection && !isBusy { Divider() }
+                Button { model.quit() } label: {
+                    Label(L("退出 Codex Rest", "Quit Codex Rest"), systemImage: "power")
                 }
-
-                Spacer(minLength: 0)
-
-                footerLink(L("退出", "Quit"), icon: "power") {
-                    model.quit()
-                }
+                .keyboardShortcut("q", modifiers: .command)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(RestDesign.symbol)
+                    .frame(width: RestDesign.control, height: RestDesign.control)
             }
-            .font(.system(size: 10.5))
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 7)
-        .padding(.bottom, 8)
-        .background(alignment: .top) {
-            Divider()
-        }
-    }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel(Text(L("更多操作", "More actions")))
+            .help(L("更多操作", "More actions"))
 
-    private func footerLink(_ title: String,
-                            icon: String,
-                            action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 10.5))
-                .frame(minHeight: 18)
-                .contentShape(Rectangle())
+            if hasSelection {
+                Toggle(L("自动续跑", "Auto-continue"), isOn: $model.autoContinue)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(RestDesign.detail)
+                    .fixedSize()
+                    .help(autoContinueHelp)
+            }
+            Spacer(minLength: RestDesign.tight)
+            if isBusy {
+                Button(L("停止续跑", "Stop Recovery"), action: model.stopAutomation)
+                    .help(L("停止自动续跑；Codex 中已经运行的任务会继续", "Stops auto-continue; tasks already running in Codex continue"))
+            } else {
+                Button(primaryTitle, action: primaryAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(primaryDisabled)
+                    .accessibilityHint(Text(primaryHint))
+                    .help(primaryHint)
+            }
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
+        .controlSize(.small)
+        .padding(.horizontal, RestDesign.inset)
+        .padding(.vertical, 9)
+        .background(alignment: .top) { Divider() }
     }
 
     private var autoContinueHelp: String {
@@ -423,7 +404,7 @@ struct ContentView: View {
 
     private var primaryTitle: String {
         if isBusy { return L("正在恢复…", "Recovering…") }
-        if !hasSelection { return L("选择对话", "Choose chats") }
+        if !hasSelection { return L("选择对话…", "Choose Chats…") }
         if selectedItems.isEmpty { return L("正在读取…", "Loading…") }
         switch guardian {
         case .connecting: return L("正在连接…", "Connecting…")
@@ -436,7 +417,7 @@ struct ContentView: View {
         if selectedOrdinaryCount > 0 && commandIsEmpty {
             return L("请先填写指令", "Enter a prompt first")
         }
-        return L("恢复所选任务", "Recover selected tasks")
+        return L("恢复所选", "Recover Selected")
     }
 
     private var primaryHint: String {
@@ -536,27 +517,29 @@ private struct OverviewTaskRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 7) {
             Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
+                .font(RestDesign.symbol)
                 .foregroundStyle(palette.statusColor(for: presentation.tone))
-                .frame(width: 13)
+                .frame(width: 16)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(thread.title.isEmpty ? L("未命名对话", "Untitled chat") : thread.title)
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(1)
+                    .font(RestDesign.rowTitle)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                     .truncationMode(.tail)
 
                 HStack(spacing: 4) {
                     Text(presentation.label)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(RestDesign.detail)
                         .foregroundStyle(statusTextColor)
                         .lineLimit(1)
+                        .layoutPriority(1)
                     Text("·")
-                        .font(.system(size: 9.5))
+                        .font(RestDesign.detail)
                         .foregroundStyle(.tertiary)
                     Text(ThreadDisplay.projectName(thread.cwd))
-                        .font(.system(size: 10))
+                        .font(RestDesign.detail)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -573,8 +556,8 @@ private struct OverviewTaskRow: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(width: 20, height: 20)
+                    .font(RestDesign.symbol)
+                    .frame(width: RestDesign.control, height: RestDesign.control)
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
@@ -583,11 +566,11 @@ private struct OverviewTaskRow: View {
             .foregroundStyle(.secondary)
             .opacity(hovering ? 1 : 0.58)
             .animation(Motion.feedback(reduceMotion: reduceMotion), value: hovering)
+            .accessibilityLabel(Text(L("对话操作", "Chat actions")))
             .help(L("在 Codex 中打开或取消守护", "Open in Codex or stop watching"))
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .frame(minHeight: 36)
+        .padding(.vertical, RestDesign.tight)
+        .frame(minHeight: RestDesign.taskRow)
         .contentShape(Rectangle())
         .background(hovering ? Color.primary.opacity(0.035) : Color.clear)
         .onHover { hovering = $0 }

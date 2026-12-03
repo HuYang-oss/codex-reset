@@ -4,7 +4,7 @@ import Testing
 @testable import CodexReset
 
 /// Opt-in integration test against the real Codex CLI in an isolated CODEX_HOME.
-/// Run with: CODEXRESET_LIVE_TEST=1 swift test --filter LiveLockIntegration
+/// Run through the local provider fixture documented in AGENTS.md.
 /// It never touches the real ~/.codex and never sends a message to a real chat.
 @Suite("Live thread-writer lock integration")
 struct LiveLockIntegrationTests {
@@ -16,13 +16,7 @@ struct LiveLockIntegrationTests {
             .appendingPathComponent("codexreset-xproc-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
-
-        setenv("OPENAI_API_KEY", "dummy", 1)
-        setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1", 1)
-        defer {
-            unsetenv("OPENAI_API_KEY")
-            unsetenv("OPENAI_BASE_URL")
-        }
+        try Self.configureLocalProvider(at: home)
 
         // Owner A: loads the thread and holds the writer lock.
         let ownerManager = AppServerManager(codexHome: home.path)
@@ -75,6 +69,27 @@ struct LiveLockIntegrationTests {
         ownerManager.stopOwnServer()
     }
 
+    /// A fixture provider in the isolated CODEX_HOME keeps model requests local.
+    private static func configureLocalProvider(at home: URL) throws {
+        let raw = try #require(ProcessInfo.processInfo.environment["CODEXRESET_LIVE_FIXTURE_URL"])
+        let url = try #require(URLComponents(string: raw))
+        try #require(url.scheme == "http" && url.host == "127.0.0.1" && url.port != nil &&
+                     url.path == "/v1" && url.query == nil && url.fragment == nil &&
+                     url.user == nil && url.password == nil)
+        let port = try #require(url.port)
+        let config = """
+            model_provider = "codex_rest_fixture"
+            [model_providers.codex_rest_fixture]
+            name = "Codex Rest local fixture"
+            base_url = "http://127.0.0.1:\(port)/v1"
+            wire_api = "responses"
+            request_max_retries = 0
+            stream_max_retries = 0
+            requires_openai_auth = false
+            """
+        try Data(config.utf8).write(to: home.appendingPathComponent("config.toml"), options: .atomic)
+    }
+
     private static func turnCount(home: URL, threadId: String) -> Int {
         let path = home.appendingPathComponent("thread_history_1.sqlite").path
         var db: OpaquePointer?
@@ -121,14 +136,7 @@ struct LiveLockIntegrationTests {
             .appendingPathComponent("codexreset-goal-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
-
-        // The turn fails immediately against a dead local endpoint; no real quota is used.
-        setenv("OPENAI_API_KEY", "dummy", 1)
-        setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1", 1)
-        defer {
-            unsetenv("OPENAI_API_KEY")
-            unsetenv("OPENAI_BASE_URL")
-        }
+        try Self.configureLocalProvider(at: home)
 
         // 1) Materialize a synthetic thread and a usage_limited Goal.
         let setupManager = AppServerManager(codexHome: home.path)
@@ -189,15 +197,7 @@ struct LiveLockIntegrationTests {
             .appendingPathComponent("codexreset-live-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
-
-        // 让隔离 app-server 的 turn 在约 20 秒内因连接失败而终止，而不是等待
-        // 真实后端或额度。只影响本测试进程及其 app-server 子进程。
-        setenv("OPENAI_API_KEY", "dummy", 1)
-        setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1", 1)
-        defer {
-            unsetenv("OPENAI_API_KEY")
-            unsetenv("OPENAI_BASE_URL")
-        }
+        try Self.configureLocalProvider(at: home)
 
         // 1) Materialize a synthetic thread with a persisted rollout.
         let setupManager = AppServerManager(codexHome: home.path)
@@ -240,7 +240,7 @@ struct LiveLockIntegrationTests {
 
         // 3) The thread must be unloaded and the writer lock released, whether the
         // turn failed synchronously or the background monitor had to release it.
-        // The isolated turn fails after ~20s; allow the 2s monitor + unload.
+        // The fixture ends the isolated turn; then allow the monitor to unload it.
         var lockStillExists = true
         for _ in 0..<180 {
             if !FileManager.default.fileExists(atPath: lockPath) {
@@ -281,6 +281,7 @@ struct LiveLockIntegrationTests {
             .appendingPathComponent("codexreset-delete-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
+        try Self.configureLocalProvider(at: home)
 
         let setupManager = AppServerManager(codexHome: home.path)
         let setup = try setupManager.startOwnServer()

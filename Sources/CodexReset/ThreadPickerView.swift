@@ -11,19 +11,17 @@ struct ThreadPickerView: View {
     let onDone: () -> Void
 
     @State private var searchText = ""
-    @State private var filter = 0
+    @State private var filter = 1
     @FocusState private var searchFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider().overlay(palette.divider)
             searchRow
-            Divider().overlay(palette.divider.opacity(0.6))
+            Divider()
             threadList
         }
         .onAppear {
-            if model.pausedThreads.count < 3 { filter = 1 }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                 searchFocused = true
             }
@@ -62,24 +60,13 @@ struct ThreadPickerView: View {
 
     private var header: some View {
         HStack(spacing: 6) {
-            Button(action: onDone) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .frame(width: 20, height: 20)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .help(L("返回概览（Esc）", "Back to overview (Esc)"))
-
-            Text(L("选择对话", "Choose chats"))
-                .font(.system(size: 12.5, weight: .semibold))
-
+            Text(L("选择对话", "Choose Chats"))
+                .font(RestDesign.heading)
             Spacer(minLength: 4)
 
             Text(L("已选 \(model.selectedThreadIds.count)",
                    "\(model.selectedThreadIds.count) selected"))
-                .font(.system(size: 10))
+                .font(RestDesign.detail)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
 
@@ -103,37 +90,36 @@ struct ThreadPickerView: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(width: 20, height: 20)
+                    .font(RestDesign.symbol)
+                    .frame(width: RestDesign.control, height: RestDesign.control)
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
             .foregroundStyle(.secondary)
+            .accessibilityLabel(Text(L("列表操作", "List actions")))
             .help(L("更多操作", "More actions"))
 
             Button(L("完成", "Done"), action: onDone)
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.accent)
-                .frame(minHeight: 20)
+                .controlSize(.small)
+                .keyboardShortcut(.defaultAction)
                 .help(L("返回概览", "Back to overview"))
         }
-        .padding(.horizontal, 10)
-        .frame(height: 36)
+        .padding(.horizontal, RestDesign.inset)
+        .frame(height: 44)
     }
 
     private var searchRow: some View {
         HStack(spacing: 6) {
             HStack(spacing: 5) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 10.5))
+                    .font(RestDesign.symbol)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
                 TextField(L("搜索对话或项目", "Search chats or projects"), text: $searchText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 11.5))
+                    .font(RestDesign.body)
                     .focused($searchFocused)
                     .accessibilityLabel(Text(L("搜索对话或项目", "Search chats or projects")))
                 if !searchText.isEmpty {
@@ -142,8 +128,8 @@ struct ThreadPickerView: View {
                         DispatchQueue.main.async { searchFocused = true }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 9.5))
-                            .frame(width: 18, height: 18)
+                            .font(RestDesign.detail)
+                            .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
@@ -151,14 +137,14 @@ struct ThreadPickerView: View {
                     .accessibilityLabel(Text(L("清除搜索", "Clear search")))
                 }
             }
-            .padding(.horizontal, 7)
-            .frame(height: 26)
-            .background(.quinary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.horizontal, RestDesign.gap)
+            .frame(height: RestDesign.control)
+            .background(.quinary, in: RoundedRectangle(cornerRadius: RestDesign.radius))
 
             filterMenu
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.horizontal, RestDesign.inset)
+        .padding(.bottom, RestDesign.gap)
     }
 
     private var filterMenu: some View {
@@ -177,12 +163,12 @@ struct ThreadPickerView: View {
             Text(filter == 0
                  ? L("暂停 \(model.pausedThreads.count)", "Paused \(model.pausedThreads.count)")
                  : L("全部 \(allCandidateCount)", "All \(allCandidateCount)"))
-                .font(.system(size: 10.5, weight: .medium))
+                .font(RestDesign.detail)
                 .lineLimit(1)
                 .monospacedDigit()
         }
         .menuStyle(.button)
-        .buttonBorderShape(.roundedRectangle(radius: 7))
+
         .controlSize(.small)
         .fixedSize()
         .accessibilityLabel(Text(L("筛选对话", "Filter chats")))
@@ -199,8 +185,8 @@ struct ThreadPickerView: View {
                     ForEach(displayed, id: \.threadId) { thread in
                         row(thread)
                         Divider()
-                            .overlay(palette.divider.opacity(0.7))
-                            .padding(.leading, 31)
+                            .padding(.leading, 46)
+                            .padding(.trailing, RestDesign.inset)
                     }
                 }
             }
@@ -217,13 +203,14 @@ struct ThreadPickerView: View {
             Toggle(isOn: selectionBinding(thread)) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(thread.title.isEmpty ? L("未命名对话", "Untitled chat") : thread.title)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
+                        .font(RestDesign.rowTitle)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                         .truncationMode(.tail)
 
                     HStack(spacing: 4) {
                         Text(ThreadDisplay.projectName(thread.cwd))
-                            .font(.system(size: 10))
+                            .font(RestDesign.detail)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         if hasGoal {
@@ -231,8 +218,9 @@ struct ThreadPickerView: View {
                         }
                         if paused {
                             Text(L("额度暂停", "Quota paused"))
-                                .font(.system(size: 9, weight: .medium))
+                                .font(RestDesign.detail)
                                 .foregroundStyle(palette.warningText)
+                                .fixedSize()
                         }
                     }
                 }
@@ -240,9 +228,9 @@ struct ThreadPickerView: View {
                 .contentShape(Rectangle())
             }
             .toggleStyle(.checkbox)
-            .controlSize(.mini)
+            .controlSize(.regular)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel(Text(thread.title))
+            .accessibilityLabel(Text(thread.title.isEmpty ? L("未命名对话", "Untitled chat") : thread.title))
             .accessibilityValue(Text(selected ? L("已选择", "Selected") : L("未选择", "Not selected")))
 
             Menu {
@@ -267,8 +255,8 @@ struct ThreadPickerView: View {
                 .disabled(selected)
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(width: 20, height: 20)
+                    .font(RestDesign.symbol)
+                    .frame(width: RestDesign.control, height: RestDesign.control)
                     .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
@@ -280,9 +268,9 @@ struct ThreadPickerView: View {
                       "Selected for auto-resume; uncheck before ignoring or deleting")
                   : L("在 Codex 中打开、忽略或删除", "Open in Codex, ignore or delete"))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .frame(minHeight: 36)
+        .padding(.horizontal, RestDesign.inset)
+        .padding(.vertical, RestDesign.tight)
+        .frame(minHeight: RestDesign.taskRow)
         .background(selected ? palette.selectionBackground : Color.clear)
         .contentShape(Rectangle())
         .animation(Motion.feedback(reduceMotion: reduceMotion), value: selected)
@@ -307,12 +295,13 @@ struct ThreadPickerView: View {
             Text(searchText.isEmpty
                  ? L("没有可选择的对话", "No chats to choose")
                  : L("没有匹配的对话", "No matching chats"))
-                .font(.system(size: 12.5, weight: .medium))
+                .font(RestDesign.rowTitle)
             Text(searchText.isEmpty
-                 ? L("额度耗尽后暂停的对话会出现在这里。",
-                     "Chats paused by a quota limit appear here.")
+                 ? (filter == 0
+                    ? L("当前没有因额度暂停的对话。", "No chats are paused by quota.")
+                    : L("Codex 对话同步后会显示在这里。", "Codex chats appear here after syncing."))
                  : L("清除搜索以查看全部对话。", "Clear the search to see all chats."))
-                .font(.system(size: 11))
+                .font(RestDesign.detail)
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
@@ -345,11 +334,9 @@ struct ThreadPickerView: View {
 private struct GoalBadge: View {
     var body: some View {
         Text("Goal")
-            .font(.system(size: 9, weight: .semibold))
+            .font(RestDesign.detail)
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 0.5)
-            .background(Capsule().fill(.quinary))
+            .fixedSize()
             .accessibilityLabel(Text(L("Goal 对话", "Goal chat")))
     }
 }

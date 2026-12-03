@@ -61,8 +61,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             button.title = "…"
             button.action = #selector(togglePopover)
             button.target = self
-            button.toolTip = L("CodexReset 用量与任务状态", "CodexReset usage and task status")
-            button.setAccessibilityLabel(L("CodexReset 状态", "CodexReset status"))
+            button.toolTip = L("Codex Rest 用量与任务状态", "Codex Rest usage and task status")
+            button.setAccessibilityLabel(L("Codex Rest 状态", "Codex Rest status"))
         }
 
         popover = NSPopover()
@@ -107,6 +107,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         let timer = Timer(timeInterval: 20, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.updateTitle() }
         }
+        timer.tolerance = 4
         RunLoop.main.add(timer, forMode: .common)
         titleTimer = timer
         updateTitle()
@@ -259,10 +260,22 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         updatePopoverSize()
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            reportTestStatusItemFrame(button)
         }
         NSApp.activate(ignoringOtherApps: true)
         popover.contentViewController?.view.window?.makeKey()
         clearInitialFocusIfOverview()
+    }
+
+    /// Capture only our status item in the isolated preview bundle.
+    private func reportTestStatusItemFrame(_ button: NSStatusBarButton) {
+        guard Bundle.main.bundleIdentifier == "com.codexreset.ProductPreview",
+              ProcessInfo.processInfo.environment["CODEXRESET_TEST_STATUS_FRAME"] == "1",
+              let window = button.window,
+              let menuTop = NSScreen.screens.first?.frame.maxY else { return }
+        let bounds = window.convertToScreen(button.convert(button.bounds, to: nil))
+        print("STATUS_ITEM_FRAME \(bounds.minX) \(menuTop - bounds.maxY) \(bounds.width) \(bounds.height)")
+        fflush(stdout)
     }
 
     /// 概览页默认不抢任何按钮焦点；键盘 Tab 仍可正常进入控件。
@@ -337,12 +350,23 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             let hosting = NSHostingController(
                 rootView: Self.wrapForTesting(SettingsPanelView().environmentObject(model))
             )
-            if #available(macOS 13.0, *) {
-                hosting.sizingOptions = [.preferredContentSize]
-            }
+            hosting.sizingOptions = []
             let win = NSWindow(contentViewController: hosting)
-            win.title = L("CodexReset 设置", "CodexReset Settings")
-            win.styleMask = [.titled, .closable, .utilityWindow]
+            win.title = L("Codex Rest 设置", "Codex Rest Settings")
+            win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            win.contentMinSize = RestDesign.settingsMinimum
+            let available = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.size
+            var preferred = RestDesign.settingsDefault
+            if Bundle.main.bundleIdentifier == "com.codexreset.ProductPreview" {
+                switch ProcessInfo.processInfo.environment["CODEXRESET_TEST_SETTINGS_SIZE"] {
+                case "minimum": preferred = RestDesign.settingsMinimum
+                case "large": preferred = NSSize(width: 830, height: 555)
+                default: break
+                }
+            }
+            let visibleHeight = available.map { max(0, $0.height - 44) } ?? preferred.height
+            win.setContentSize(NSSize(width: min(preferred.width, available?.width ?? preferred.width),
+                                      height: min(preferred.height, visibleHeight)))
             win.isReleasedWhenClosed = false
             win.isMovableByWindowBackground = true
             settingsWindow = win
@@ -373,11 +397,13 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     }
 
     private func updateTitle() {
-        settingsWindow?.title = L("CodexReset 设置", "CodexReset Settings")
+        settingsWindow?.title = L("Codex Rest 设置", "Codex Rest Settings")
         guard let button = statusItem.button else { return }
         let quota = model.quotaStatus
         let selectedCount = model.selectedThreadIds.count
         let guardian = model.guardianStatus
+        let percent = model.menuQuotaWindow.remainingPercent(in: quota?.main)
+        let percentText = percent.map { "\($0)%" }
 
         let stateText: String
         var badge: String?
@@ -394,15 +420,15 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             shortTitle = L("离线", "Offline")
         case .idle:
             if let quota, !quota.canAutoResume {
-                let reset = quota.blockingResetAt ?? quota.main.primary?.resetsAt
+                let reset = quota.isLimited ? quota.blockingResetAt ?? quota.main.primary?.resetsAt : nil
                 stateText = selectedCount == 0
-                    ? L("额度受限，未选择守护任务", "Quota limited; no watched tasks")
-                    : L("额度受限，暂无可自动恢复任务", "Quota limited; no auto-recoverable tasks")
+                    ? L("额度不可用，尚未选择任务", "Quota unavailable; no watched tasks")
+                    : L("额度不可用", "Quota unavailable")
                 badge = "hourglass"
-                shortTitle = shortCountdown(until: reset) ?? "\(max(0, quota.remainingPercent))%"
+                shortTitle = shortCountdown(until: reset) ?? percentText ?? "—"
             } else {
                 stateText = L("待命", "Standby")
-                shortTitle = quota.map { "\(max(0, $0.remainingPercent))%" } ?? "—"
+                shortTitle = percentText ?? "—"
             }
         case .waitingQuota(_, let resetsAt):
             let reset = resetsAt ?? quota?.blockingResetAt ?? quota?.main.primary?.resetsAt
@@ -412,11 +438,11 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         case .watching:
             stateText = L("正在守护任务", "Guarding tasks")
             badge = "eye"
-            shortTitle = quota.map { "\(max(0, $0.remainingPercent))%" } ?? "—"
+            shortTitle = percentText ?? "—"
         case .running:
             stateText = L("正在恢复或执行", "Recovering or running")
             badge = "bolt.fill"
-            shortTitle = quota.map { "\(max(0, $0.remainingPercent))%" } ?? L("执行中", "Running")
+            shortTitle = percentText ?? L("执行中", "Running")
         case .needsAttention(let count):
             let attentionStates = model.selectedTaskPresentations
                 .map { $0.presentation.state }
@@ -436,8 +462,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             shortTitle = L("已停止", "Stopped")
         }
 
-        let primaryLeft = max(0, 100 - (quota?.main.primary?.usedPercent ?? 0))
-        let secondaryLeft = max(0, 100 - (quota?.main.secondary?.usedPercent ?? 0))
+        let primaryLeft = MenuQuotaWindow.fiveHours.remainingPercent(in: quota?.main).map { "\($0)%" } ?? "—"
+        let secondaryLeft = MenuQuotaWindow.weekly.remainingPercent(in: quota?.main).map { "\($0)%" } ?? "—"
         let connectionUnavailable: Bool
         switch guardian {
         case .connecting, .disconnected:
@@ -447,45 +473,55 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         }
         let quotaLine: String
         if let quota {
-            let confirmation = connectionUnavailable
-                ? L("额度状态未知", "Quota status unknown")
-                : (quota.canAutoResume
-                   ? L("额度已确认", "Quota confirmed")
-                   : L("额度待确认", "Quota unconfirmed"))
+            let confirmation: String
+            if quota.isLimited {
+                confirmation = L("额度受限", "Quota limited")
+            } else if quota.canAutoResume {
+                confirmation = L("额度可用", "Quota available")
+            } else {
+                confirmation = L("额度待确认", "Quota unconfirmed")
+            }
             quotaLine = connectionUnavailable
-                ? L("额度：上次读取结果（5小时剩余 \(primaryLeft)% · 每周剩余 \(secondaryLeft)%）",
-                    "Quota: last known values (5h left \(primaryLeft)%, week left \(secondaryLeft)%)")
-                : L("5小时剩余 \(primaryLeft)% · 每周剩余 \(secondaryLeft)% · \(confirmation)",
-                    "5h left \(primaryLeft)% · week left \(secondaryLeft)% · \(confirmation)")
+                ? L("额度：上次读取结果（5小时剩余 \(primaryLeft) · 每周剩余 \(secondaryLeft)）",
+                    "Quota: last known values (5h left \(primaryLeft), week left \(secondaryLeft))")
+                : L("5小时剩余 \(primaryLeft) · 每周剩余 \(secondaryLeft) · \(confirmation)",
+                    "5h left \(primaryLeft) · week left \(secondaryLeft) · \(confirmation)")
         } else {
             quotaLine = L("额度：暂时不可用", "Quota: unavailable")
         }
 
         var countdownLine: String?
         switch guardian {
-        case .waitingQuota:
-            countdownLine = L("恢复倒计时：\(shortTitle)", "Reset in: \(shortTitle)")
-        case .idle where quota?.canAutoResume != true:
-            countdownLine = L("恢复倒计时：\(shortTitle)", "Reset in: \(shortTitle)")
+        case .waitingQuota(_, let resetAt):
+            if let countdown = shortCountdown(until: resetAt) {
+                countdownLine = L("恢复倒计时：\(countdown)", "Reset in: \(countdown)")
+            }
+        case .idle where quota?.isLimited == true:
+            if let countdown = shortCountdown(until: quota?.blockingResetAt ?? quota?.main.primary?.resetsAt) {
+                countdownLine = L("恢复倒计时：\(countdown)", "Reset in: \(countdown)")
+            }
         default:
             break
         }
 
-        var tooltipLines = ["CodexReset", stateText]
+        var tooltipLines = ["Codex Rest", stateText]
         if let countdownLine {
             tooltipLines.append(countdownLine)
         }
         tooltipLines.append(quotaLine)
+        let windowLabel = model.menuQuotaWindow.title
+        let windowLine = L("菜单栏额度：\(windowLabel)", "Menu bar quota: \(windowLabel)")
+        tooltipLines.append(windowLine)
         tooltipLines.append(L("已选任务：\(selectedCount) 个", "Selected tasks: \(selectedCount)"))
         let tooltip = tooltipLines.joined(separator: "\n")
-        let accessibilityState = [stateText, countdownLine]
+        let accessibilityState = [stateText, countdownLine, windowLine]
             .compactMap { $0 }
             .joined(separator: "。")
 
         // 只更新真正变化的元素：额度环绘制和菜单栏文本重排都不便宜。
-        let imageKey = "\(quota?.remainingPercent ?? 0)-\(badge ?? "-")"
+        let imageKey = "\(percentText ?? "-")-\(badge ?? "-")"
         if imageKey != lastMenuImageKey {
-            button.image = statusImage(percent: quota?.remainingPercent ?? 0, badge: badge)
+            button.image = statusImage(percent: percent, badge: badge)
             lastMenuImageKey = imageKey
         }
         if button.title != shortTitle {
@@ -496,7 +532,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         if signature != lastMenuSignature {
             lastMenuSignature = signature
             button.toolTip = tooltip
-            button.setAccessibilityLabel(L("CodexReset 状态", "CodexReset status"))
+            button.setAccessibilityLabel(L("Codex Rest 状态", "Codex Rest status"))
             button.setAccessibilityValue("\(accessibilityState)。\(quotaLine)。\(L("已选任务 \(selectedCount) 个", "\(selectedCount) tasks selected"))")
             button.setAccessibilityHelp(tooltip)
         }
@@ -505,19 +541,24 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private func shortCountdown(until timestamp: Int?) -> String? {
         guard let timestamp else { return nil }
         let remaining = TimeInterval(timestamp) - Date().timeIntervalSince1970
-        guard remaining > 0 else { return L("<1m", "<1m") }
+        guard remaining > 0 else { return nil }
         let minutes = max(1, Int(ceil(remaining / 60)))
+        if minutes >= 1440 {
+            let days = Int(ceil(Double(minutes) / 1440))
+            return L("\(days)天", "\(days)d")
+        }
         let hours = minutes / 60
         let remainder = minutes % 60
         if hours > 0 {
-            return remainder == 0 ? "\(hours)h" : "\(hours)h\(remainder)m"
+            if remainder == 0 { return L("\(hours)小时", "\(hours)h") }
+            return L("\(hours)时\(remainder)分", "\(hours)h \(remainder)m")
         }
-        return "\(minutes)m"
+        return L("\(minutes)分钟", "\(minutes)m")
     }
 
     /// 模板图标：保留额度环作为应用状态图标，再用 SF Symbol 小徽标表达守护状态。
     /// 不使用 emoji，深色/浅色菜单栏自动反转。
-    private func statusImage(percent: Int, badge badgeSymbol: String?) -> NSImage {
+    private func statusImage(percent: Int?, badge badgeSymbol: String?) -> NSImage {
         let pointSize = NSSize(width: 22, height: 18)
         let image = NSImage(size: NSSize(width: 44, height: 36))
         image.lockFocus()
@@ -525,17 +566,19 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         let ringRect = NSRect(x: 2, y: 4, width: 28, height: 28)
         let track = NSBezierPath(ovalIn: ringRect)
         track.lineWidth = 4.5
-        NSColor.black.withAlphaComponent(0.26).setStroke()
+        if percent == nil {
+            track.setLineDash([3, 4], count: 2, phase: 0)
+        }
+        NSColor.black.withAlphaComponent(percent == nil ? 0.48 : 0.26).setStroke()
         track.stroke()
 
-        let clamped = min(max(percent, 0), 100)
-        if clamped > 0 {
+        if let percent, percent > 0 {
             let arc = NSBezierPath()
             arc.appendArc(
                 withCenter: NSPoint(x: ringRect.midX, y: ringRect.midY),
                 radius: ringRect.width / 2,
                 startAngle: 90,
-                endAngle: 90 - 360 * (CGFloat(clamped) / 100),
+                endAngle: 90 - 360 * (CGFloat(percent) / 100),
                 clockwise: true
             )
             arc.lineWidth = 4.5
