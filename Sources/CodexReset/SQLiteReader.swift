@@ -308,6 +308,36 @@ final class SQLiteReader {
         allThreadsOrNil(limit: limit) ?? []
     }
 
+    /// 只读取指定线程的标题与项目，供概览页补齐已选任务。
+    /// nil 表示数据库暂时不可读；空数组表示这些线程已不存在。
+    func threadSummaries(ids: [String]) -> [PausedThread]? {
+        let unique = Array(Set(ids)).filter { !$0.isEmpty }
+        guard !unique.isEmpty else { return [] }
+
+        var result: [PausedThread] = []
+        for start in stride(from: 0, to: unique.count, by: 400) {
+            let batch = Array(unique[start..<min(start + 400, unique.count)])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            guard let rows = queryRows(path: stateDbPath, sql: """
+                SELECT id, \(effectiveTitleSQL), cwd, updated_at
+                FROM threads
+                WHERE id IN (\(placeholders))
+                """, args: batch) else { return nil }
+
+            for row in rows {
+                let threadId = row[0] as? String ?? ""
+                guard !threadId.isEmpty else { continue }
+                let title = displayTitle(threadId: threadId, stateTitle: row[1] as? String)
+                let cwd = row[2] as? String ?? ""
+                let updatedAt = row[3] as? Int ?? 0
+                result.append(PausedThread(threadId: threadId, title: title, cwd: cwd,
+                                           recoveryHint: nil, failedAt: updatedAt,
+                                           failedTurnId: nil))
+            }
+        }
+        return result
+    }
+
     /// 判断是否为子代理线程（state 库 source 以 {"subagent" 开头）
     private func isSubagentThread(threadId: String) -> Bool {
         guard let source = threadSource(threadId: threadId) else { return false }

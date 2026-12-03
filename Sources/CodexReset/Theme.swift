@@ -53,7 +53,7 @@ struct AppPalette {
 
     /// 选中行背景：低饱和强调色 tint，文字仍用 `.primary`。
     var selectionBackground: Color {
-        Color.accentColor.opacity(dark ? 0.18 : 0.12)
+        Color.accentColor.opacity(dark ? 0.16 : 0.09)
     }
 
     /// 警告条背景/边框：橙色只作为状态信号。

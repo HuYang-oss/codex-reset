@@ -114,8 +114,9 @@ final class AppModel: ObservableObject {
     private var client: AppServerClient?
     private var timer: Timer?
     private var reconnectTimer: Timer?
-    /// 面板是否可见；关闭时不扫描全部对话。
+    /// 面板是否可见；只有选择页需要完整对话列表。
     private var panelVisible = false
+    private var showingThreadChooser = false
     private var lastAllThreadsRefresh = Date.distantPast
     private var pollTick = 0
     private var isRefreshing = false
@@ -278,10 +279,9 @@ final class AppModel: ObservableObject {
         )
         _ = screenLockMonitor.isLocked
         refreshPausedThreads()
-        // 全部对话只在有已选任务（菜单栏需要标题）或面板打开时读取；
-        // 没有任务时不再启动即扫描全部历史。
+        // 启动时只补已选任务的标题/项目，不扫描全部历史。
         if !selectedThreadIds.isEmpty {
-            refreshAllThreads()
+            Task { await refreshSelectedThreadSummariesAsync() }
         }
         Task { await connectAndBegin() }
     }
@@ -477,13 +477,15 @@ final class AppModel: ObservableObject {
             await connectAndBegin()
         }
         await refreshPausedThreadsAsync()
+        if panelVisible {
+            await refreshSelectedThreadSummariesAsync()
+        }
         await refreshSelectedTurnStatusesAsync()
         await reconcileRecoveryRecordsAsync()
-        // 全部对话只在面板可见时刷新；关闭时无需为不可见的列表扫描数据库，
-        // 也不需要在每次轮询后重建菜单栏依赖。面板打开会显式刷新。
-        if panelVisible {
+        // 完整列表只在选择页可见时按分钟刷新；概览页不扫描全部历史。
+        if panelVisible, showingThreadChooser,
+           Date().timeIntervalSince(lastAllThreadsRefresh) >= 45 {
             await refreshAllThreadsAsync()
-            lastAllThreadsRefresh = Date()
         }
     }
 
@@ -552,17 +554,35 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 面板显示/关闭时调整刷新策略。关闭后不再每轮扫描全部对话。
+    /// 面板显示/关闭时调整刷新策略。概览页只刷新暂停列表和已选任务，
+    /// 完整对话目录由选择页按需加载。
     func setPanelVisible(_ visible: Bool) {
         panelVisible = visible
         if visible {
-            lastAllThreadsRefresh = Date.distantPast
             Task {
-                await refreshAllThreadsAsync()
+                await refreshPausedThreadsAsync()
+                await refreshSelectedThreadSummariesAsync()
                 await refreshSelectedTurnStatusesAsync()
             }
+        } else {
+            showingThreadChooser = false
         }
         scheduleNextPoll(after: visible ? 1 : nil)
+    }
+
+    /// 进入选择页时才读取完整目录；离开后立即恢复轻量轮询。
+    func setThreadChooserVisible(_ visible: Bool) {
+        let effective = panelVisible && visible
+        guard effective != showingThreadChooser else { return }
+        showingThreadChooser = effective
+        guard effective else { return }
+        // 标记为刚刚刷新，避免紧接着的 1 秒轮询再次扫描同一份目录。
+        lastAllThreadsRefresh = Date()
+        Task { [weak self] in
+            guard let self else { return }
+            await self.refreshAllThreadsAsync()
+        }
+        scheduleNextPoll(after: 1)
     }
 
     private func handleScreenLockChange() {
@@ -808,7 +828,7 @@ final class AppModel: ObservableObject {
         Task { await refreshAllThreadsAsync() }
     }
 
-    /// 刷新「全部对话」列表与 Goal 状态（面板打开/每 5 分钟）。
+    /// 刷新「全部对话」列表与 Goal 状态（仅选择页需要）。
     /// 数据库短暂不可读时保留上一次成功结果。
     func refreshAllThreadsAsync() async {
         let home = codexHome
@@ -844,6 +864,7 @@ final class AppModel: ObservableObject {
             goalStatuses = [:]
             goalReadError = "\(error)"
         }
+        lastAllThreadsRefresh = Date()
     }
 
     // MARK: - 忽略 / 删除对话
@@ -1665,6 +1686,53 @@ final class AppModel: ObservableObject {
                       "Paused-chat list temporarily unreadable; keeping the last result and retrying")
         }
         updateIdleSleepPrevention()
+    }
+
+    /// 只补齐已勾选任务的标题/项目和 Goal 状态。概览页不再为几条任务扫描上千条历史。
+    private func refreshSelectedThreadSummariesAsync() async {
+        let ids = Array(selectedThreadIds)
+        guard !ids.isEmpty else { return }
+        let home = codexHome
+        let snapshot = await Task.detached(priority: .utility) {
+            let summaries = SQLiteReader(codexHome: home).threadSummaries(ids: ids)
+            let goals: Result<[String: GoalRecord], Error>
+            do {
+                goals = .success(try GoalReader(codexHome: home).all())
+            } catch {
+                goals = .failure(error)
+            }
+            return (summaries, goals)
+        }.value
+
+        if let summaries = snapshot.0, !summaries.isEmpty {
+            var merged = allThreads
+            var changed = false
+            for summary in summaries {
+                if let index = merged.firstIndex(where: { $0.threadId == summary.threadId }) {
+                    if merged[index].title != summary.title || merged[index].cwd != summary.cwd {
+                        merged[index] = summary
+                        changed = true
+                    }
+                } else {
+                    merged.append(summary)
+                    changed = true
+                }
+            }
+            if changed { allThreads = merged }
+        }
+
+        // 只更新已选任务，避免为了 UI 判定 Goal 而读取整份线程目录。
+        if case .success(let goals) = snapshot.1 {
+            var updated = goalStatuses
+            for threadId in ids {
+                if let goal = goals[threadId] {
+                    updated[threadId] = goal.status
+                } else {
+                    updated.removeValue(forKey: threadId)
+                }
+            }
+            if updated != goalStatuses { goalStatuses = updated }
+        }
     }
 
     /// 读取已勾选线程的最新 turn 状态，供没有恢复记录时展示「Codex 正在执行/已结束」。

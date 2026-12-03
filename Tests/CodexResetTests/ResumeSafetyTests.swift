@@ -127,6 +127,29 @@ struct ResumeSafetyTests {
         }
     }
 
+    @Test("Targeted summaries only read the requested threads")
+    func targetedThreadSummariesOnlyReadRequestedThreads() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        try executeSQL(at: home.appendingPathComponent("state_5.sqlite"), """
+            CREATE TABLE threads (id TEXT, title TEXT, cwd TEXT, source TEXT, archived INTEGER, updated_at INTEGER, updated_at_ms INTEGER);
+            INSERT INTO threads VALUES ('selected-a', 'Selected A', '/tmp/a', 'user', 0, 3, 3);
+            INSERT INTO threads VALUES ('not-selected', 'Not selected', '/tmp/b', 'user', 0, 2, 2);
+            INSERT INTO threads VALUES ('selected-b', 'Selected B', '/tmp/c', 'user', 0, 1, 1);
+            """)
+
+        let summaries = try #require(SQLiteReader(codexHome: home.path)
+            .threadSummaries(ids: ["selected-a", "selected-b"]))
+        #expect(Set(summaries.map(\.threadId)) == Set(["selected-a", "selected-b"]))
+        #expect(summaries.first(where: { $0.threadId == "selected-a" })?.cwd == "/tmp/a")
+        #expect(SQLiteReader(codexHome: home.path).threadSummaries(ids: [] )?.isEmpty == true)
+
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        #expect(SQLiteReader(codexHome: missing.path).threadSummaries(ids: ["selected-a"]) == nil)
+    }
+
     @Test("Custom desktop thread name is preferred for GUI title matching")
     func customThreadNamePreferredForGUITitle() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

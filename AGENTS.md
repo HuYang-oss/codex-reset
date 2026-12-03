@@ -6,7 +6,7 @@
 
 - 原生 macOS 菜单栏 App（SwiftUI + AppKit，macOS 14+，本机 macOS 27 / SDK 26.5）。
 - 自有 `codex app-server` stdio 子进程；不监听端口，不修改 `~/.codex/config.toml`。
-- 版本 2.1.0（2.0.0 为恢复机制基线，2.1.0 为紧凑 UI 修订）；架构、恢复机制、设计系统见项目根：
+- 版本 2.2.0（2.0.0 为恢复机制基线，2.1.0 为紧凑 UI 修订，2.2.0 为内联选择与高密度排版）；架构、恢复机制、设计系统见项目根：
   - `../ARCHITECTURE.md`
   - `../reports/RECOVERY_DESIGN.md`
   - `../notes/DESIGN_SYSTEM.md`
